@@ -353,8 +353,8 @@ ruff format --check .
 如果你的研究使用了这个原生 PyTorch 模板，请引用实际使用的版本：
 
 ```bibtex
-@software{seeingtimes2026pytorchhydra,
-  author  = {{SeeingTimes}},
+@software{zan2026pytorchhydra,
+  author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
   version = {0.5.0},

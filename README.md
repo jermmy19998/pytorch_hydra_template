@@ -355,8 +355,8 @@ Migration references: [API index](https://lightning.ai/docs/pytorch/stable/optio
 If you use this native PyTorch template in your research, please cite the version you used:
 
 ```bibtex
-@software{seeingtimes2026pytorchhydra,
-  author  = {{SeeingTimes}},
+@software{zan2026pytorchhydra,
+  author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
   version = {0.5.0},
