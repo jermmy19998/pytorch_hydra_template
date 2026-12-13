@@ -10,6 +10,7 @@ defaults:
   - scheduler: plateau
   - loss: cross_entropy
   - metric: accuracy
+  - task: classification
   - callbacks: default
   - logger: null # set logger here or use command line (e.g. `python source/train.py logger=tensorboard`)
   - trainer: default
@@ -37,6 +38,13 @@ data:
 
 # Schedule independent folds on visible GPUs instead of using DDP.
 parallel: false
+ema: false
+ema_decay: 0.999
+swa: false
+swa_start: 1
+strict_resume: true
+output_policy: error
+optimized_metric: null
 
 # task name, determines output directory path
 task_name: "train"
@@ -68,17 +76,18 @@ hydra:
              torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
 
       Options below describe the bundled presets. Defaults are in parentheses.
-      bool = true | false. Use ++key=value to add or override an optional key.
+      bool = true | false. Use key=value for all built-in fields.
       Select a preset before setting its fields. Use --cfg job to inspect the result.
 
       [Presets]
+        task                  classification (default) | regression (scalar)
         data                  mnist (default)
         model                 mnist (default)
         trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
         optimizer             adam (default) | adamw
         scheduler             plateau (default) | cosine; use '~scheduler' to disable
-        loss                  cross_entropy (default)
-        metric                accuracy (default) | loss
+        loss                  cross_entropy (classification) | mse (regression default) | mae
+        metric                accuracy (classification) | loss | mae (regression default) | rmse
         callbacks             default | none | model_checkpoint | early_stopping |
                               model_summary | rich_progress_bar
         logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -92,6 +101,12 @@ hydra:
 
       [Run and folds]
         train                 bool (true); false evaluates ckpt_path without training
+        ema                   bool (false); average after every optimizer update
+        ema_decay             number in [0,1) (0.999)
+        swa                   bool (false); average at epoch end; mutually exclusive with ema
+        swa_start             first SWA epoch (1, one-based)
+        strict_resume         bool (true); check settings, world size and data fingerprint
+        output_policy         error (default) | overwrite; use a fresh directory for resume
         ckpt_path             null (default) | checkpoint path; resume/evaluate one split only
         seed                  integer (42) | null to skip global seeding
         tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
@@ -113,6 +128,8 @@ hydra:
         data.data_dir              directory (paths.data_dir)
         data.batch_size            positive global integer (128), divisible by world size
         data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
+        data.split                 official (default) | legacy (pool train and test)
+        data.task                  inherits task; stratified classification or shuffled regression
         data.split_seed            integer (42); standard split only
         data.seed                  integer | null (inherits seed); loader randomness
         data.num_workers           integer >= 0 (0)
@@ -133,33 +150,40 @@ hydra:
         trainer.compile                  bool (false)
         trainer.deterministic            bool (false); takes priority over benchmark
         trainer.benchmark                bool (false); cuDNN benchmarking
-        ++trainer.strategy               auto (default) | ddp (requires torchrun)
-        ++trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
-        ++trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
+        trainer.strategy               auto (default) | ddp (requires torchrun)
+        trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
+        trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
                                          CPU maps FP16 to BF16
-        ++trainer.gradient_clip_val      null (default) | positive maximum gradient norm
-        ++trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
-        ++trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
-        ++trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
-        ++trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
-        ++trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
-        ++trainer.fast_dev_run           bool (false); true runs one batch per stage
-        ++trainer.detect_anomaly         bool (false)
-        ++trainer.profiler               null (off) | simple
+        trainer.accumulate_grad_batches  positive integer (1); align mid-epoch validation to updates
+        trainer.check_finite             bool (true); check losses, gradients and scores
+        trainer.gradient_clip_val      null (default) | positive maximum gradient norm
+        trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
+        trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
+        trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
+        trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
+        trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
+        trainer.fast_dev_run           bool (false); true runs one batch per stage
+        trainer.detect_anomaly         bool (false)
+        trainer.profiler               null (off) | simple
 
       [Optimization and metrics]
         optimizer.lr              number >= 0 (0.001)
         optimizer.weight_decay    number >= 0 (adam: 0.0, adamw: 0.01)
+        scheduler.interval        epoch (default) | step (cosine only, per optimizer update)
+        scheduler.warmup_epochs   non-negative integer (0); less than T_max for cosine
+        scheduler.warmup_lr       initial warmup LR (0.000001)
+        scheduler.min_lr          minimum LR (0.0)
         scheduler.monitor         plateau: logged metric key (val/loss)
         scheduler.mode            plateau: min (default) | max
         scheduler.factor          plateau: multiplier in [0,1) (0.1)
         scheduler.patience        plateau: integer >= 0 (10)
         scheduler.T_max           cosine: positive integer (trainer.max_epochs)
         loss.label_smoothing      number in [0,1] (0.0)
-        metric.monitor            val/acc (accuracy) | val/loss (loss) | custom val/<key>
-        metric.mode               max (accuracy) | min (loss)
+        metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+        metric.mode               max (accuracy) | min (loss, mae, rmse)
+        metric.meter.task         inherits task with metric=loss
         metric.meter._partial_    true (required for the device-aware meter factory)
-        ++optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+        optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
         Legacy aliases: model.optimizer.*, model.scheduler.*, model.compile map to
         optimizer.*, scheduler.*, trainer.compile respectively.
 
@@ -167,13 +191,14 @@ hydra:
         callbacks.rich_progress_bar.live             bool (true); false keeps summaries only
         callbacks.model_summary.max_depth            -1 (all) | integer >= 0
         callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
-        callbacks.model_checkpoint.filename          template (epoch_{epoch:03d}) | null
+        callbacks.model_checkpoint.filename          template (best) | null; best.ckpt + best.json track the winner
         callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
         callbacks.model_checkpoint.mode              min | max (metric.mode)
         callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
         callbacks.model_checkpoint.save_last         bool (true) | null (off)
         callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
-        callbacks.model_checkpoint.every_n_epochs    null (every eligible epoch) | positive integer
+        callbacks.model_checkpoint.every_n_epochs    N >= 1 (1, every epoch) | null (off)
+        callbacks.model_checkpoint.keep_last_n       null (unlimited) | N >= 1; keep N archives
         callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
         callbacks.model_checkpoint.verbose           bool (false)
         callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
@@ -216,7 +241,7 @@ hydra:
         logger.comet.offline                 bool (false)
         logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
         logger.mlflow.tags                   mapping | null (default)
-        ++logger.mlflow.experiment_name      string (default)
+        logger.mlflow.experiment_name      string (default)
         logger.neptune.project               workspace/project string
 
       [Paths, display and custom components]

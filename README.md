@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.6.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.6.1</h1>
 
 <div align="center">
 
@@ -76,7 +76,35 @@ python source/train.py trainer.max_epochs=1 logger=csv seed=0
 
 Dependencies and CLI entry points are defined in `pyproject.toml`. Reinstall the editable package after moving the checkout. The installed commands `train_command`, `inference_command` and `analyze_command` also work outside the repository.
 
-The first run downloads MNIST into `data/`. The default configuration trains on CPU for 10 epochs with a batch size of 128 and an initial Adam learning rate of 0.001. To match earlier experiments, the data module combines all 70,000 examples and uses seed 42 to split them into 55,000 training, 5,000 validation, and 10,000 test examples. **This is not the official MNIST test split.** Do not compare scores directly with results on the official test set.
+The first run downloads MNIST into `data/`. Defaults: CPU, 10 epochs, batch size 128, Adam LR 0.001. The official training set supplies 55,000 training and 5,000 validation images; all 10,000 official test images stay separate. Use `data.split=legacy` only to reproduce the older pooled split.
+
+## Training options in v0.6.1
+
+`task=classification` is the default. `task=regression` predicts a single number with MSE and MAE by default. The example treats the digit as a numeric target. Replace the data in [dataset.py](source/dataset/dataset.py); [loader.py](source/dataset/loader.py) handles loaders and samplers. Regression uses shuffled folds, not class stratification.
+
+Both schedules use timm. Plateau steps by epoch; cosine can also step per optimizer update. An accumulation window averages samples, including a shorter final window. EMA updates after each successful optimizer step; SWA averages epochs and recalibrates BatchNorm on training data. Choose one. Validation, best weights, OOF and inference use the same selected weights. Full checkpoints also store the raw model and averaging state. `trainer.check_finite=true` checks losses, gradients and metrics. `strict_resume=true` checks the recorded configuration, data fingerprint and world size; keep cosine `scheduler.T_max` fixed when resuming.
+
+```bash
+# Warm up for two epochs, then decay per optimizer update
+python source/train.py scheduler=cosine scheduler.warmup_epochs=2 scheduler.interval=step trainer.accumulate_grad_batches=4 ema=true
+
+# SWA instead of EMA
+python source/train.py swa=true swa_start=6
+
+# Scalar regression on MNIST digit values
+python source/train.py task=regression fold=all metric=rmse logger=csv hydra.run.dir=logs/digit_regression
+python source/inference.py task=regression cv_dir=logs/digit_regression
+
+# Save every epoch, every fifth epoch, or only the latest three archives
+python source/train.py callbacks.model_checkpoint.every_n_epochs=1
+python source/train.py callbacks.model_checkpoint.every_n_epochs=5
+python source/train.py callbacks.model_checkpoint.keep_last_n=3
+
+# Best and last only, best only, or last only
+python source/train.py callbacks.model_checkpoint.every_n_epochs=null
+python source/train.py callbacks.model_checkpoint.every_n_epochs=null callbacks.model_checkpoint.save_last=false
+python source/train.py callbacks.model_checkpoint.every_n_epochs=null callbacks.model_checkpoint.save_top_k=0
+```
 
 ## Command-line help
 
@@ -95,19 +123,20 @@ Use `--cfg job` to preview the composed configuration before training, `--hydra-
 
 ### Training parameter reference
 
-Expand a section to see the same options as `train.py --help`. Optional keys use `++` so the command works whether the preset declares them or not.
+Expand a section to see the same options as `train.py --help`. Built-in trainer fields use `key=value` directly.
 
 <details>
 <summary>Presets</summary>
 
 ```text
+  task                  classification (default) | regression (scalar)
   data                  mnist (default)
   model                 mnist (default)
   trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
   optimizer             adam (default) | adamw
   scheduler             plateau (default) | cosine; use '~scheduler' to disable
-  loss                  cross_entropy (default)
-  metric                accuracy (default) | loss
+  loss                  cross_entropy (classification) | mse (regression default) | mae
+  metric                accuracy (classification) | loss | mae (regression default) | rmse
   callbacks             default | none | model_checkpoint | early_stopping |
                         model_summary | rich_progress_bar
   logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -127,6 +156,12 @@ Expand a section to see the same options as `train.py --help`. Optional keys use
 
 ```text
   train                 bool (true); false evaluates ckpt_path without training
+  ema                   bool (false); average after every optimizer update
+  ema_decay             number in [0,1) (0.999)
+  swa                   bool (false); average at epoch end; mutually exclusive with ema
+  swa_start             first SWA epoch (1, one-based)
+  strict_resume         bool (true); check settings, world size and data fingerprint
+  output_policy         error (default) | overwrite; use a fresh directory for resume
   ckpt_path             null (default) | checkpoint path; resume/evaluate one split only
   seed                  integer (42) | null to skip global seeding
   tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
@@ -154,6 +189,8 @@ Expand a section to see the same options as `train.py --help`. Optional keys use
   data.data_dir              directory (paths.data_dir)
   data.batch_size            positive global integer (128), divisible by world size
   data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
+  data.split                 official (default) | legacy (pool train and test)
+  data.task                  inherits task; stratified classification or shuffled regression
   data.split_seed            integer (42); standard split only
   data.seed                  integer | null (inherits seed); loader randomness
   data.num_workers           integer >= 0 (0)
@@ -180,19 +217,21 @@ Expand a section to see the same options as `train.py --help`. Optional keys use
   trainer.compile                  bool (false)
   trainer.deterministic            bool (false); takes priority over benchmark
   trainer.benchmark                bool (false); cuDNN benchmarking
-  ++trainer.strategy               auto (default) | ddp (requires torchrun)
-  ++trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
-  ++trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
+  trainer.strategy               auto (default) | ddp (requires torchrun)
+  trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
+  trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
                                    CPU maps FP16 to BF16
-  ++trainer.gradient_clip_val      null (default) | positive maximum gradient norm
-  ++trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
-  ++trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
-  ++trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
-  ++trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
-  ++trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
-  ++trainer.fast_dev_run           bool (false); true runs one batch per stage
-  ++trainer.detect_anomaly         bool (false)
-  ++trainer.profiler               null (off) | simple
+  trainer.accumulate_grad_batches  positive integer (1); align mid-epoch validation to updates
+  trainer.check_finite             bool (true); check losses, gradients and scores
+  trainer.gradient_clip_val      null (default) | positive maximum gradient norm
+  trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
+  trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
+  trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
+  trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
+  trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
+  trainer.fast_dev_run           bool (false); true runs one batch per stage
+  trainer.detect_anomaly         bool (false)
+  trainer.profiler               null (off) | simple
 ```
 
 </details>
@@ -203,16 +242,21 @@ Expand a section to see the same options as `train.py --help`. Optional keys use
 ```text
   optimizer.lr              number >= 0 (0.001)
   optimizer.weight_decay    number >= 0 (adam: 0.0, adamw: 0.01)
+  scheduler.interval        epoch (default) | step (cosine only, per optimizer update)
+  scheduler.warmup_epochs   non-negative integer (0); less than T_max for cosine
+  scheduler.warmup_lr       initial warmup LR (0.000001)
+  scheduler.min_lr          minimum LR (0.0)
   scheduler.monitor         plateau: logged metric key (val/loss)
   scheduler.mode            plateau: min (default) | max
   scheduler.factor          plateau: multiplier in [0,1) (0.1)
   scheduler.patience        plateau: integer >= 0 (10)
   scheduler.T_max           cosine: positive integer (trainer.max_epochs)
   loss.label_smoothing      number in [0,1] (0.0)
-  metric.monitor            val/acc (accuracy) | val/loss (loss) | custom val/<key>
-  metric.mode               max (accuracy) | min (loss)
+  metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+  metric.mode               max (accuracy) | min (loss, mae, rmse)
+  metric.meter.task         inherits task with metric=loss
   metric.meter._partial_    true (required for the device-aware meter factory)
-  ++optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+  optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
   Legacy aliases: model.optimizer.*, model.scheduler.*, model.compile map to
   optimizer.*, scheduler.*, trainer.compile respectively.
 ```
@@ -226,13 +270,14 @@ Expand a section to see the same options as `train.py --help`. Optional keys use
   callbacks.rich_progress_bar.live             bool (true); false keeps summaries only
   callbacks.model_summary.max_depth            -1 (all) | integer >= 0
   callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
-  callbacks.model_checkpoint.filename          template (epoch_{epoch:03d}) | null
+  callbacks.model_checkpoint.filename          template (best) | null; best.ckpt + best.json track the winner
   callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
   callbacks.model_checkpoint.mode              min | max (metric.mode)
   callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
   callbacks.model_checkpoint.save_last         bool (true) | null (off)
   callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
-  callbacks.model_checkpoint.every_n_epochs    null (every eligible epoch) | positive integer
+  callbacks.model_checkpoint.every_n_epochs    N >= 1 (1, every epoch) | null (off)
+  callbacks.model_checkpoint.keep_last_n       null (unlimited) | N >= 1; keep N archives
   callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
   callbacks.model_checkpoint.verbose           bool (false)
   callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
@@ -281,7 +326,7 @@ Expand a section to see the same options as `train.py --help`. Optional keys use
   logger.comet.offline                 bool (false)
   logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
   logger.mlflow.tags                   mapping | null (default)
-  ++logger.mlflow.experiment_name      string (default)
+  logger.mlflow.experiment_name      string (default)
   logger.neptune.project               workspace/project string
 ```
 
@@ -452,7 +497,7 @@ python source/train.py debug=limit
 python source/train.py debug=overfit
 python source/train.py debug=profiler
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp_sim
-python source/train.py trainer=gpu +trainer.precision=16-mixed
+python source/train.py trainer=gpu trainer.precision=16-mixed
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
 python source/train.py -m optimizer.lr=0.001,0.003
 python source/train.py -m hparams_search=mnist_optuna hydra.sweeper.n_trials=3
@@ -569,11 +614,11 @@ python source/train.py fold=0,3 oof=true metric=loss logger=csv seed=42
 
 On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., return_predictions=True, sync_dist=False)` directly to get scores, predictions and targets. It processes the full unsharded fold regardless of validation batch limits. `fast_dev_run` skips OOF. Normal validation and testing return scores only. Custom meters implement `update(loss, logits, targets)` and `compute(sync_dist=True)`; do not run collectives when `sync_dist=False`. `cv/mean` averages fold scores, not pooled nonlinear metrics such as AUC.
 
-`predict_one_epoch` and OOF share `predictions_from_logits`. The example still assumes single-label classification for splitting and probability export. For regression or segmentation, adapt splitting, inference inputs and export formats as needed.
+`predict_one_epoch` and OOF share `predictions_from_logits`. Classification uses softmax, scalar regression uses raw values. The MNIST image pipeline is still task-specific. FiftyOne error analysis expects classification probabilities.
 
 ## Single-model and ensemble inference
 
-[inference.py](source/inference.py) runs in one process. Select **one** of `cv_dir`, `ckpt_path`, or `ckpt_paths`. With `cv_dir`, it reads saved checkpoints from `cv_results.csv`, not a glob of every checkpoint. Use matching model settings. It averages softmax probabilities before choosing a class.
+[inference.py](source/inference.py) runs in one process. Select **one** of `cv_dir`, `ckpt_path`, or `ckpt_paths`. With `cv_dir`, it reads `checkpoints.json` even when `oof=false`, falling back to `cv_results.csv` for older runs. Use matching model settings. It averages class probabilities or scalar regression outputs.
 
 ```bash
 # All recorded folds
@@ -594,7 +639,7 @@ Without `input_dir`, inference uses official MNIST test images. A directory is s
 
 `train=false` requires `ckpt_path` and computes test metrics without building an optimizer. Use `inference.py` to export class probabilities.
 
-By default, training outputs go to `logs/<run_id>/`. Under `checkpoints/`, `last.ckpt` stores the latest epoch and `epoch_*.ckpt` stores the best epoch by `val/acc`. After training, the engine tests the best weights, or the current weights if checkpointing is disabled.
+Training outputs go to `logs/<run_id>/`. By default, `checkpoints/` stores every completed epoch. `best.json` beside `best.ckpt` records the zero-based `epoch`, displayed `epoch_number`, step, fold, monitor, score, validation loss and metrics from that check. Ties keep the earlier winner. `best.ckpt` tracks validation improvements, including mid-epoch checks (weights only). `last.ckpt` records each epoch end, even without validation. Use it for resume. `save_weights_only=true` disables full resume. Periodic archives use zero-based names, e.g. `epoch_004.ckpt` after five epochs. `keep_last_n` limits archives, not ranked checkpoints. Use a fresh directory for each run. `output_policy=overwrite` permits replacing artifacts; it does not clear stale files.
 
 ```bash
 python source/train.py trainer.max_epochs=1 hydra.run.dir=logs/example
@@ -614,9 +659,9 @@ Older checkpoints may work for evaluation if `weights_only=True` can load them a
 | --- | --- |
 | `train` / `train=false`, device placement, optimization, precision, gradient clipping | [train.py](source/train.py) and the epoch functions in [engine.py](source/engine/engine.py) |
 | `LightningModule`, training, validation, test steps, optimizers | `MNISTModule(nn.Module)` in [model.py](source/models/model.py). The forward pass returns logits; the epoch functions compute loss and accuracy. |
-| `LightningDataModule`, `save_hyperparameters` | [mnist_datamodule.py](source/dataset/mnist_datamodule.py) uses a plain Python class with explicit parameters, `prepare_data/setup/teardown`, and three data loaders. |
+| `LightningDataModule`, `save_hyperparameters` | [dataset.py](source/dataset/dataset.py) uses a plain Python class with explicit parameters, `prepare_data/setup/teardown`, and three data loaders. |
 | `self.log`, `MeanMetric`, `Accuracy`, `MaxMetric` | `ClassificationMetrics` sums sample-weighted totals across processes before division and exposes `metrics` and `val/acc_best`. |
-| `ModelCheckpoint`, `EarlyStopping`, Rich summaries and progress | [callbacks.py](source/engine/callbacks.py) counts validation checks for early stopping and uses end-of-epoch metrics for top-k checkpoints. |
+| `ModelCheckpoint`, `EarlyStopping`, Rich summaries and progress | [callbacks.py](source/engine/callbacks.py) counts validation checks for early stopping and checks top-k scores at validation time. |
 | Logging and hyperparameters | [loggers.py](source/engine/loggers.py) and [logging_utils.py](source/utils/logging_utils.py). The entry points close loggers via `ExitStack`. |
 | `seed_everything`, DDP, rank-zero logging | [seed.py](source/utils/seed.py), [distributed.py](source/engine/distributed.py) and [pylogger.py](source/utils/pylogger.py) |
 
@@ -646,7 +691,7 @@ If you use this native PyTorch template in your research, please cite the versio
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.6.0},
+  version = {0.6.1},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

@@ -56,7 +56,7 @@ def _collect_fold(config):
         if any(k.startswith("oof/") for k in metrics)
         else None
     )
-    return metrics, objects["best_model_path"], size
+    return metrics, objects["inference_path"], size
 
 
 def parallel_folds(jobs, devices):

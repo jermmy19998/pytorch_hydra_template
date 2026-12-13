@@ -1,6 +1,7 @@
 """Single-checkpoint and probability-averaged inference for MNIST classifiers."""
 
 import csv
+import json
 import logging
 import os
 from pathlib import Path
@@ -51,13 +52,13 @@ class InferenceImages(Dataset):
 
 
 @torch.inference_mode()
-def ensemble(model, loader, paths, device, amp_dtype=None):
+def ensemble(model, loader, paths, device, amp_dtype=None, task="classification"):
     """Keep only one network on the device and accumulate probabilities on CPU."""
     total = None
     model.eval()
     for path in paths:
         load_weights(model, path)
-        probs = engine.predict_one_epoch(model, loader, device, amp_dtype=amp_dtype)
+        probs = engine.predict_one_epoch(model, loader, device, amp_dtype=amp_dtype, task=task)
         if total is None:
             total = probs
         else:
@@ -72,8 +73,14 @@ def checkpoint_paths(cfg):
     folds = cfg.get("folds")
     if cfg.get("cv_dir") is not None:
         root = Path(cfg.cv_dir)
-        with (root / "cv_results.csv").open(newline="", encoding="utf-8") as file:
-            available = {int(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)}
+        index = root / "checkpoints.json"
+        if index.is_file():
+            available = {
+                int(k): v for k, v in json.loads(index.read_text(encoding="utf-8")).items()
+            }
+        else:
+            with (root / "cv_results.csv").open(newline="", encoding="utf-8") as file:
+                available = {int(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)}
         if folds is None:
             folds = list(available)
         if (
@@ -81,7 +88,7 @@ def checkpoint_paths(cfg):
             or not folds
             or any(type(f) is not int or not available.get(f) for f in folds)
         ):
-            raise ValueError("Requested folds must have saved checkpoints in cv_results.csv")
+            raise ValueError("Requested folds must have saved checkpoints in the run index")
         paths = [root / available[f] for f in folds]
     else:
         if folds is not None:
@@ -117,7 +124,9 @@ def inference(cfg: DictConfig):
     device = build_device(cfg.trainer)
     model = hydra.utils.instantiate(cfg.model).to(device)
     dtype = amp_dtype_for(device, cfg.trainer.get("precision", 32))
-    probabilities = ensemble(model, loader, paths, device, dtype)
+    probabilities = ensemble(
+        model, loader, paths, device, dtype, cfg.get("task", "classification")
+    )
     write_predictions(cfg.output_file, ids, probabilities)
     log.info(
         "Wrote %d predictions from %d checkpoint(s) to %s", len(ids), len(paths), cfg.output_file

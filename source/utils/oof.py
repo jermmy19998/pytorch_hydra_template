@@ -22,25 +22,46 @@ log = logging.getLogger(__name__)
 def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if probabilities.ndim != 2 or not torch.isfinite(probabilities).all():
-        raise ValueError("Expected finite [samples, classes] probabilities")
+    regression = probabilities.ndim == 1
+    if probabilities.ndim not in (1, 2) or not torch.isfinite(probabilities).all():
+        raise ValueError("Expected finite predictions")
     if len(ids) != len(probabilities) or (targets is not None and len(targets) != len(ids)):
         raise ValueError("Sample IDs, probabilities and targets must have equal lengths")
     columns = ["sample_id"]
     if targets is not None:
         columns.extend(["fold", "target"])
-    columns += ["prediction", *[f"prob_{i}" for i in range(probabilities.size(1))]]
+    columns.append("prediction")
+    if not regression:
+        columns.extend(f"prob_{i}" for i in range(probabilities.size(1)))
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(columns)
         for i, probs in enumerate(probabilities.tolist()):
+            if regression:
+                meta = [fold, float(targets[i])] if targets is not None else []
+                writer.writerow([ids[i], *meta, probs])
+                continue
             meta = [fold, int(targets[i])] if targets is not None else []
             writer.writerow([ids[i], *meta, probs.index(max(probs)), *probs])
 
 
-def save_oof(model, subset, device, *, criterion, meter, amp_dtype, fold, batch_size, path):
+def save_oof(
+    model,
+    subset,
+    device,
+    *,
+    criterion,
+    meter,
+    amp_dtype,
+    fold,
+    batch_size,
+    path,
+    task="classification",
+    loader=None,
+):
     """Use the validation loop on the entire held-out fold in original subset order."""
-    loader = DataLoader(subset, batch_size=batch_size, shuffle=False)
+    if loader is None:
+        loader = DataLoader(subset, batch_size=batch_size, shuffle=False)
     scores, predictions, targets = engine.valid_one_epoch(
         model,
         loader,
@@ -48,6 +69,7 @@ def save_oof(model, subset, device, *, criterion, meter, amp_dtype, fold, batch_
         device,
         meter=meter,
         amp_dtype=amp_dtype,
+        task=task,
         return_predictions=True,
         sync_dist=False,
     )
@@ -89,7 +111,19 @@ def merge_oof(
         if not count or count != expected:
             raise ValueError(f"Incomplete OOF fold {fold}: expected {expected}, got {count}")
         checkpoint = (checkpoints or {}).get(fold)
-        if fold_metrics is None:
+        if fold_metrics is None and "prob_0" not in columns:
+            errors = [
+                float(row["prediction"]) - float(row["target"])
+                for row in rows.values()
+                if int(row["fold"]) == fold
+            ]
+            values = {
+                "mae": fmean(abs(err) for err in errors),
+                "rmse": fmean(err**2 for err in errors) ** 0.5,
+            }
+            if monitor == "val/acc":
+                monitor = "val/mae"
+        elif fold_metrics is None:
             # Standalone merges have no validation metrics, only the exported predictions.
             correct = sum(
                 row["prediction"] == row["target"]
@@ -141,6 +175,11 @@ def summarize_folds(scores, pool_size, root, monitor):
         summary["oof_loss"] = (
             sum(s["oof/loss"] * s["samples"] for s in scores) / summary["samples"]
         )
+    for key in ("mae", "rmse"):
+        if f"oof/{key}" in scores[0]:
+            power = 2 if key == "rmse" else 1
+            pooled = sum(s[f"oof/{key}"] ** power * s["samples"] for s in scores)
+            summary[f"oof_{key}"] = (pooled / summary["samples"]) ** (1 / power)
     with (root / "cv_results.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(scores[0]))
         writer.writeheader()
@@ -155,6 +194,14 @@ def aggregate_folds(results, files, root, pool_size, num_folds, monitor):
         key: torch.stack([r["metrics"][key] for r in results.values()]).mean()
         for key in set.intersection(*(set(r["metrics"]) for r in results.values()))
     }
+    paths = {
+        str(f): os.path.relpath(r["best_model_path"], root) if r["best_model_path"] else None
+        for f, r in results.items()
+    }
+    if any(paths.values()):
+        (root / "checkpoints.json").write_text(
+            json.dumps(paths, indent=2) + "\n", encoding="utf-8"
+        )
     if files:
         summary = merge_oof(
             files,
@@ -175,6 +222,9 @@ def aggregate_folds(results, files, root, pool_size, num_folds, monitor):
         )
         aggregated["cv/mean"] = torch.tensor(summary["mean_score"])
         aggregated["cv/std"] = torch.tensor(summary["std_score"])
+        for key in ("mae", "rmse"):
+            if f"oof_{key}" in summary:
+                aggregated[f"oof/{key}"] = torch.tensor(summary[f"oof_{key}"])
         if "oof_accuracy" in summary:
             aggregated["oof/acc"] = torch.tensor(summary["oof_accuracy"])
         if "oof_loss" in summary:
@@ -220,7 +270,7 @@ def with_folds(train):
                 if primary:
                     log.info("Training fold %d in %s", fold, job.paths.output_dir)
                 metrics, objects = train(job)
-                path = objects["best_model_path"]
+                path = objects["inference_path"]
                 size = (
                     len(objects["datamodule"].data_val.dataset)
                     if any(k.startswith("oof/") for k in metrics)

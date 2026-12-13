@@ -1,6 +1,7 @@
 """Regression tests for the native runtime without external services."""
 
 import csv
+import json
 from importlib.util import find_spec
 
 import pytest
@@ -26,12 +27,26 @@ def test_patience_counts_checks():
 
 
 def test_top_k_last_and_best(tmp_path):
-    cb = ModelCheckpoint(dirpath=str(tmp_path), monitor="loss", save_last=True, save_top_k=2)
+    cb = ModelCheckpoint(
+        dirpath=str(tmp_path),
+        monitor="loss",
+        save_last=True,
+        save_top_k=2,
+        auto_insert_metric_name=False,
+    )
     for i, loss in enumerate([1.0, 0.2, 0.3, 0.9]):
         cb.save(
             epoch=i, step=i, metrics={"loss": loss}, make_state=lambda _, epoch=i: {"epoch": epoch}
         )
-    assert len(list(tmp_path.glob("*.ckpt"))) == 3
+    assert len(cb.scores) == 2
+    assert cb.best_model_path == str(tmp_path / "best.ckpt")
+    assert {p.name for p in tmp_path.glob("*.ckpt")} == {
+        "best.ckpt",
+        "last.ckpt",
+        "ranked_001_1.ckpt",
+        "ranked_002_2.ckpt",
+    }
+    assert json.loads((tmp_path / "best.json").read_text())["score"] == 0.2
     assert torch.load(cb.best_model_path, weights_only=True)["epoch"] == 1
     assert torch.load(tmp_path / "last.ckpt", weights_only=True)["epoch"] == 3
 
@@ -61,7 +76,7 @@ def test_tensorboard(tmp_path):
 @pytest.mark.slow
 def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path, tiny_mnist):
     cfg_train.data.data_dir = str(tiny_mnist)
-    cfg_train.data.train_val_test_split = [32, 15, 17]
+    cfg_train.data.train_val_test_split = [24, 8, 32]
     cfg_train.data.batch_size = 16
     cfg_train.data.num_workers = 2
     HydraConfig().set_config(cfg_train)
@@ -126,8 +141,8 @@ def test_validation_schedule(cfg_train, tiny_mnist, monkeypatch, stop_mid_epoch)
 
     HydraConfig().set_config(cfg_train)
     cfg_train.data.data_dir = str(tiny_mnist)
-    cfg_train.data.train_val_test_split = [32, 15, 17]
-    cfg_train.data.batch_size = 8
+    cfg_train.data.train_val_test_split = [24, 8, 32]
+    cfg_train.data.batch_size = 6
     cfg_train.trainer.limit_train_batches = 4
     cfg_train.trainer.limit_val_batches = 1
     cfg_train.trainer.limit_test_batches = 2
@@ -188,7 +203,7 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
 
     HydraConfig().set_config(cfg_train)
     cfg_train.data.data_dir = str(tiny_mnist)
-    cfg_train.data.train_val_test_split = [32, 15, 17]
+    cfg_train.data.train_val_test_split = [24, 8, 32]
     cfg_train.data.batch_size = 8
     cfg_train.logger = OmegaConf.create(
         {"csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}}
@@ -204,6 +219,13 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
         assert report["best_model_path"] == objects["best_model_path"]
         assert report["best_score"] == pytest.approx(metrics["val/acc"].item())
         saved = torch.load(report["best_model_path"], weights_only=True, map_location="cpu")
+        directory = folder / "checkpoints"
+        assert (directory / "epoch_000.ckpt").is_file()
+        info = json.loads((directory / "best.json").read_text())
+        assert info["epoch"] == saved["epoch"]
+        assert info["score"] == report["best_score"] == info["metrics"]["val/acc"]
+        assert info["loss"] == info["metrics"]["val/loss"]
+        assert "train/loss" in info["metrics"]
         assert saved["run"]["seed"] == seed
         assert saved["run"]["run_name"] == folder.name
         assert saved["run"]["snapshot_id"] == report["snapshot_id"] == params["snapshot_id"]
@@ -273,3 +295,161 @@ def test_training_log_matches_terminal(tmp_path, tiny_mnist):
     ):
         lines = [line for line in terminal.splitlines() if marker in line]
         assert len(lines) == 1 and saved.splitlines().count(lines[0]) == 1
+
+
+def test_accumulation_matches_sample_weighted_updates():
+    from copy import deepcopy
+
+    from source.engine import train_one_epoch
+
+    model = torch.nn.Linear(2, 1)
+    reference = deepcopy(model)
+    x, y = torch.randn(6, 2), torch.randn(6)
+    updates = []
+    for net, pieces, accumulation in ((model, [3, 1, 2], 2), (reference, [4, 2], 1)):
+        batches = list(zip(x.split(pieces), y.split(pieces), strict=True))
+        train_one_epoch(
+            net,
+            batches,
+            torch.nn.MSELoss(),
+            torch.optim.SGD(net.parameters(), lr=0.1),
+            "cpu",
+            task="regression",
+            accumulate_grad_batches=accumulation,
+            on_update=lambda: updates.append(1),
+        )
+    assert len(updates) == 4
+    for left, right in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(left, right)
+    with pytest.raises(FloatingPointError):
+        train_one_epoch(
+            model,
+            [(x, y * float("nan"))],
+            torch.nn.MSELoss(),
+            torch.optim.SGD(model.parameters(), lr=0.1),
+            "cpu",
+            task="regression",
+        )
+
+
+def test_mid_epoch_best_and_unvalidated_last(cfg_train, tiny_mnist, tmp_path, monkeypatch):
+    from source import engine
+
+    HydraConfig().set_config(cfg_train)
+    cfg_train.data.data_dir = str(tiny_mnist)
+    cfg_train.data.batch_size = 8
+    cfg_train.data.folds = [0]
+    cfg_train.oof = False
+    cfg_train.trainer.limit_train_batches = 1.0
+    cfg_train.trainer.val_check_interval = 1
+    cfg_train.trainer.max_epochs = 3
+    cfg_train.trainer.check_val_every_n_epoch = 2
+    cfg_train.callbacks.model_checkpoint.keep_last_n = 2
+    scores = iter([0.1, 0.9, 0.2])
+    expected = []
+
+    def validate(net, *args, **kwargs):
+        expected.append(next(net.parameters()).detach().clone())
+        return {"loss": 1.0, "acc": next(scores)}
+
+    monkeypatch.setattr(engine, "valid_one_epoch", validate)
+    metrics, objects = train(cfg_train)
+    directory = tmp_path / "fold_0/checkpoints"
+    assert {p.name for p in directory.iterdir()} == {
+        "best.ckpt",
+        "best.json",
+        "last.ckpt",
+        "epoch_001.ckpt",
+        "epoch_002.ckpt",
+    }
+    best = torch.load(objects["best_model_path"], weights_only=True)
+    last = torch.load(directory / "last.ckpt", weights_only=True)
+    info = json.loads((directory / "best.json").read_text())
+    assert info["mid_epoch"] and info["epoch"] == 1 and info["epoch_number"] == 2
+    assert info["score"] == 0.9 and info["loss"] == 1.0 and info["global_step"] == 5
+    assert "train/loss" not in info["metrics"]
+    assert best["mid_epoch"] and best["global_step"] == 5
+    torch.testing.assert_close(next(iter(best["state_dict"].values())), expected[1])
+    assert last["epoch"] == 2 and last["global_step"] == 9
+    assert last["best_score"] == pytest.approx(metrics["val/acc_best"].item())
+    from source.inference import checkpoint_paths
+
+    assert checkpoint_paths(OmegaConf.create({"cv_dir": str(tmp_path)})) == [
+        directory / "best.ckpt"
+    ]
+
+
+@pytest.mark.parametrize("method", ["ema", "swa"])
+def test_average_resume(cfg_train, tiny_mnist, tmp_path, method):
+    HydraConfig().set_config(cfg_train)
+    cfg_train.data.data_dir = str(tiny_mnist)
+    cfg_train.data.batch_size = 8
+    cfg_train.data.folds = [0]
+    cfg_train.trainer.limit_train_batches = 1.0
+    cfg_train.trainer.accumulate_grad_batches = 2
+    cfg_train[method] = True
+    cfg_train.trainer.max_epochs = 2
+    _, full = train(cfg_train)
+    assert full["global_step"] == 4
+
+    def load(folder):
+        return torch.load(folder / "fold_0/checkpoints/last.ckpt", weights_only=True)
+
+    full_state = load(tmp_path)
+    cfg_train.paths.output_dir = str(tmp_path / "first")
+    cfg_train.trainer.max_epochs = 1
+    train(cfg_train)
+    cfg_train.paths.output_dir = str(tmp_path / "second")
+    cfg_train.ckpt_path = str(tmp_path / "first/fold_0/checkpoints/last.ckpt")
+    cfg_train.trainer.max_epochs = 2
+    train(cfg_train)
+    resumed = load(tmp_path / "second")
+    for key in ("state_dict", "raw_model", "average"):
+        torch.testing.assert_close(full_state[key], resumed[key], rtol=0, atol=0)
+    assert resumed["average"]["n_averaged"] == (5 if method == "ema" else 2)
+    cfg_train.data.batch_size = 4
+    with pytest.raises(ValueError, match="Resume settings differ"):
+        train(cfg_train)
+
+
+def test_timm_warmup_per_update():
+    from source.engine.scheduler import build_scheduler
+
+    optimizer = torch.optim.SGD(torch.nn.Linear(2, 1).parameters(), lr=0.1)
+    config = OmegaConf.load("configs/scheduler/cosine.yaml")
+    config.update(T_max=3, warmup_epochs=1, warmup_lr=0.01, interval="step")
+    scheduler = build_scheduler(config, optimizer, updates_per_epoch=2)
+    assert type(scheduler).__module__.startswith("timm.")
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.01)
+    for step, expected in [(1, 0.055), (2, 0.1), (4, 0.05), (6, 0.0)]:
+        scheduler.step_update(step)
+        assert optimizer.param_groups[0]["lr"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "period,keep,expected",
+    [(None, None, []), (1, None, [0, 1, 2, 3, 4]), (2, None, [1, 3]), (2, 1, [3])],
+)
+def test_checkpoint_period_and_retention(tmp_path, period, keep, expected):
+    checkpoint = ModelCheckpoint(
+        dirpath=str(tmp_path),
+        filename="best",
+        monitor="loss",
+        save_last=True,
+        every_n_epochs=period,
+        keep_last_n=keep,
+    )
+    for epoch in range(5):
+        checkpoint.save(
+            epoch=epoch,
+            step=epoch,
+            metrics={"loss": epoch},
+            make_state=lambda _, e=epoch: {"epoch": e},
+        )
+    assert {p.name for p in tmp_path.glob("*.ckpt")} == {
+        "best.ckpt",
+        "last.ckpt",
+        *(f"epoch_{i:03}.ckpt" for i in expected),
+    }
+    assert torch.load(tmp_path / "best.ckpt", weights_only=True)["epoch"] == 0
+    assert torch.load(tmp_path / "last.ckpt", weights_only=True)["epoch"] == 4

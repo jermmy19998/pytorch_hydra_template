@@ -72,7 +72,7 @@ def test_seeded_sampler_and_split(tiny_mnist):
     from source.utils.seed import set_loader_epoch
 
     def make(seed, rank):
-        data = MNISTDataModule(tiny_mnist, (32, 15, 17), seed=seed)
+        data = MNISTDataModule(tiny_mnist, (24, 8, 32), seed=seed)
         data.setup(rank=rank, world_size=2)
         return data, data.train_dataloader()
 
@@ -86,3 +86,17 @@ def test_seeded_sampler_and_split(tiny_mnist):
     assert order != list(other.sampler)
     set_loader_epoch(left, 1)
     assert order != list(left.sampler)
+
+
+def test_official_split_is_isolated(tiny_mnist):
+    from source.dataset.loader import DataLoaders
+
+    data = MNISTDataModule(tiny_mnist, (24, 8, 32))
+    data.setup()
+    assert isinstance(data, DataLoaders)
+    assert data.data_train.dataset.train and data.data_val.dataset.train
+    assert not data.data_test.train
+    assert not set(data.data_train.indices).intersection(data.data_val.indices)
+    legacy = MNISTDataModule(tiny_mnist, (32, 15, 17), split="legacy")
+    legacy.setup()
+    assert len(legacy.data_test) == 17

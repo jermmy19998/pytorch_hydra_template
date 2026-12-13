@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - override /loss: mse
+  - override /metric: mae
+
+task: regression
+model:
+  net:
+    output_size: 1

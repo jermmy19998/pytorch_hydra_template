@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.6.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.6.1</h1>
 
 <div align="center">
 
@@ -76,7 +76,35 @@ python source/train.py trainer.max_epochs=1 logger=csv seed=0
 
 依赖和命令入口定义在 `pyproject.toml`。移动项目目录后需重新安装可编辑包。安装后可在仓库外运行 `train_command`、`inference_command` 和 `analyze_command`。
 
-首次运行会下载 MNIST 至 `data/`。默认在 CPU 上训练 10 轮，batch size 为 128，Adam 初始学习率为 0.001。为保持旧实验可比性，仍按种子 42 合并并重新划分 70,000 个样本（55,000 / 5,000 / 10,000）。**这不是 MNIST 官方测试划分**，不应与官方测试集结果直接比较。
+首次运行会下载 MNIST 至 `data/`。默认 CPU 训练 10 轮，全局批量 128，Adam 学习率 0.001。官方训练集划分为 55,000 张训练、5,000 张验证，官方 10,000 张测试图像保持独立。仅在复现旧实验时使用 `data.split=legacy` 合并重划。
+
+## v0.6.1 训练选项
+
+默认 `task=classification`。`task=regression` 使用单输出、MSE 损失和 MAE 指标，示例把数字标签当数值目标。更换数据时修改 [dataset.py](source/dataset/dataset.py)，加载与采样在 [loader.py](source/dataset/loader.py)。分类使用分层折，回归使用打乱后的普通折。
+
+两种调度器都使用 timm。Plateau 按轮更新，Cosine 还可按实际优化步更新。梯度按累积窗口内的样本数加权，最后不足一组也会更新。EMA 在每次有效更新后执行，SWA 按轮平均并用训练数据重新估计 BatchNorm 统计量，两者二选一。验证、最佳权重、OOF 和推理使用相同的选定权重，完整检查点另存原始模型和平均状态。`trainer.check_finite=true` 检查损失、梯度和指标。`strict_resume=true` 校验已记录的关键配置、数据指纹和进程数；余弦续训时保持 `scheduler.T_max` 一致。
+
+```bash
+# Warm up for two epochs, then decay per optimizer update
+python source/train.py scheduler=cosine scheduler.warmup_epochs=2 scheduler.interval=step trainer.accumulate_grad_batches=4 ema=true
+
+# SWA instead of EMA
+python source/train.py swa=true swa_start=6
+
+# Scalar regression on MNIST digit values
+python source/train.py task=regression fold=all metric=rmse logger=csv hydra.run.dir=logs/digit_regression
+python source/inference.py task=regression cv_dir=logs/digit_regression
+
+# Save every epoch, every fifth epoch, or only the latest three archives
+python source/train.py callbacks.model_checkpoint.every_n_epochs=1
+python source/train.py callbacks.model_checkpoint.every_n_epochs=5
+python source/train.py callbacks.model_checkpoint.keep_last_n=3
+
+# Best and last only, best only, or last only
+python source/train.py callbacks.model_checkpoint.every_n_epochs=null
+python source/train.py callbacks.model_checkpoint.every_n_epochs=null callbacks.model_checkpoint.save_last=false
+python source/train.py callbacks.model_checkpoint.every_n_epochs=null callbacks.model_checkpoint.save_top_k=0
+```
 
 ## 命令行帮助
 
@@ -95,19 +123,20 @@ torchrun --help
 
 ### 训练参数完整速查
 
-展开各组可查看与 `train.py --help` 一致的全部内置参数。`|` 表示可选值，`bool` 表示 `true` 或 `false`，括号内标明默认值或用途。`++` 可新增或覆盖参数；切换预设后默认值可能改变。自定义组件的额外参数由对应构造函数决定。
+展开各组可查看与 `train.py --help` 一致的全部内置参数。`|` 表示可选值，`bool` 表示 `true` 或 `false`，括号内标明默认值或用途。内置训练参数直接使用 `key=value`；切换预设后默认值可能改变。自定义组件的额外参数由对应构造函数决定。
 
 <details>
 <summary>配置预设</summary>
 
 ```text
+  task                  classification (default) | regression (scalar)
   data                  mnist (default)
   model                 mnist (default)
   trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
   optimizer             adam (default) | adamw
   scheduler             plateau (default) | cosine; use '~scheduler' to disable
-  loss                  cross_entropy (default)
-  metric                accuracy (default) | loss
+  loss                  cross_entropy (classification) | mse (regression default) | mae
+  metric                accuracy (classification) | loss | mae (regression default) | rmse
   callbacks             default | none | model_checkpoint | early_stopping |
                         model_summary | rich_progress_bar
   logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -127,6 +156,12 @@ torchrun --help
 
 ```text
   train                 bool (true); false evaluates ckpt_path without training
+  ema                   bool (false); average after every optimizer update
+  ema_decay             number in [0,1) (0.999)
+  swa                   bool (false); average at epoch end; mutually exclusive with ema
+  swa_start             first SWA epoch (1, one-based)
+  strict_resume         bool (true); check settings, world size and data fingerprint
+  output_policy         error (default) | overwrite; use a fresh directory for resume
   ckpt_path             null (default) | checkpoint path; resume/evaluate one split only
   seed                  integer (42) | null to skip global seeding
   tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
@@ -154,6 +189,8 @@ torchrun --help
   data.data_dir              directory (paths.data_dir)
   data.batch_size            positive global integer (128), divisible by world size
   data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
+  data.split                 official (default) | legacy (pool train and test)
+  data.task                  inherits task; stratified classification or shuffled regression
   data.split_seed            integer (42); standard split only
   data.seed                  integer | null (inherits seed); loader randomness
   data.num_workers           integer >= 0 (0)
@@ -180,19 +217,21 @@ torchrun --help
   trainer.compile                  bool (false)
   trainer.deterministic            bool (false); takes priority over benchmark
   trainer.benchmark                bool (false); cuDNN benchmarking
-  ++trainer.strategy               auto (default) | ddp (requires torchrun)
-  ++trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
-  ++trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
+  trainer.strategy               auto (default) | ddp (requires torchrun)
+  trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
+  trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
                                    CPU maps FP16 to BF16
-  ++trainer.gradient_clip_val      null (default) | positive maximum gradient norm
-  ++trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
-  ++trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
-  ++trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
-  ++trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
-  ++trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
-  ++trainer.fast_dev_run           bool (false); true runs one batch per stage
-  ++trainer.detect_anomaly         bool (false)
-  ++trainer.profiler               null (off) | simple
+  trainer.accumulate_grad_batches  positive integer (1); align mid-epoch validation to updates
+  trainer.check_finite             bool (true); check losses, gradients and scores
+  trainer.gradient_clip_val      null (default) | positive maximum gradient norm
+  trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
+  trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
+  trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
+  trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
+  trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
+  trainer.fast_dev_run           bool (false); true runs one batch per stage
+  trainer.detect_anomaly         bool (false)
+  trainer.profiler               null (off) | simple
 ```
 
 </details>
@@ -203,16 +242,21 @@ torchrun --help
 ```text
   optimizer.lr              number >= 0 (0.001)
   optimizer.weight_decay    number >= 0 (adam: 0.0, adamw: 0.01)
+  scheduler.interval        epoch (default) | step (cosine only, per optimizer update)
+  scheduler.warmup_epochs   non-negative integer (0); less than T_max for cosine
+  scheduler.warmup_lr       initial warmup LR (0.000001)
+  scheduler.min_lr          minimum LR (0.0)
   scheduler.monitor         plateau: logged metric key (val/loss)
   scheduler.mode            plateau: min (default) | max
   scheduler.factor          plateau: multiplier in [0,1) (0.1)
   scheduler.patience        plateau: integer >= 0 (10)
   scheduler.T_max           cosine: positive integer (trainer.max_epochs)
   loss.label_smoothing      number in [0,1] (0.0)
-  metric.monitor            val/acc (accuracy) | val/loss (loss) | custom val/<key>
-  metric.mode               max (accuracy) | min (loss)
+  metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+  metric.mode               max (accuracy) | min (loss, mae, rmse)
+  metric.meter.task         inherits task with metric=loss
   metric.meter._partial_    true (required for the device-aware meter factory)
-  ++optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+  optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
   Legacy aliases: model.optimizer.*, model.scheduler.*, model.compile map to
   optimizer.*, scheduler.*, trainer.compile respectively.
 ```
@@ -226,13 +270,14 @@ torchrun --help
   callbacks.rich_progress_bar.live             bool (true); false keeps summaries only
   callbacks.model_summary.max_depth            -1 (all) | integer >= 0
   callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
-  callbacks.model_checkpoint.filename          template (epoch_{epoch:03d}) | null
+  callbacks.model_checkpoint.filename          template (best) | null; best.ckpt + best.json track the winner
   callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
   callbacks.model_checkpoint.mode              min | max (metric.mode)
   callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
   callbacks.model_checkpoint.save_last         bool (true) | null (off)
   callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
-  callbacks.model_checkpoint.every_n_epochs    null (every eligible epoch) | positive integer
+  callbacks.model_checkpoint.every_n_epochs    N >= 1 (1, every epoch) | null (off)
+  callbacks.model_checkpoint.keep_last_n       null (unlimited) | N >= 1; keep N archives
   callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
   callbacks.model_checkpoint.verbose           bool (false)
   callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
@@ -281,7 +326,7 @@ torchrun --help
   logger.comet.offline                 bool (false)
   logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
   logger.mlflow.tags                   mapping | null (default)
-  ++logger.mlflow.experiment_name      string (default)
+  logger.mlflow.experiment_name      string (default)
   logger.neptune.project               workspace/project string
 ```
 
@@ -452,7 +497,7 @@ python source/train.py debug=limit
 python source/train.py debug=overfit
 python source/train.py debug=profiler
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp_sim
-python source/train.py trainer=gpu +trainer.precision=16-mixed
+python source/train.py trainer=gpu trainer.precision=16-mixed
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
 python source/train.py -m optimizer.lr=0.001,0.003
 python source/train.py -m hparams_search=mnist_optuna hydra.sweeper.n_trials=3
@@ -478,7 +523,7 @@ torchrun --standalone --nproc-per-node=2 source/train.py train=false trainer=ddp
 
 ## 分层 K 折交叉验证
 
-默认 `data.fold=null`，保留原有划分。指定从 0 开始的折号后，改用[分层 K 折](source/dataset/components/folds.py)，忽略 `train_val_test_split`。五折时，每折从官方训练集取 48,000 张训练、12,000 张验证，官方测试集的 10,000 张不参与分折。所有折保持相同的 `data.fold_seed=42`，训练随机性另由 `seed` 控制。
+默认 `data.fold=null`，使用普通划分。指定从 0 开始的折号后，改用[分层 K 折](source/dataset/components/folds.py)，忽略 `train_val_test_split`。五折时，每折从官方训练集取 48,000 张训练、12,000 张验证，官方测试集的 10,000 张不参与分折。所有折保持相同的 `data.fold_seed=42`，训练随机性另由 `seed` 控制。
 
 ```bash
 # All folds on CPU
@@ -569,11 +614,11 @@ python source/train.py fold=0,3 oof=true metric=loss logger=csv seed=42
 
 OOF 在主进程加载最佳权重后直接调用 `valid_one_epoch(..., return_predictions=True, sync_dist=False)`，返回指标、预测和标签。它使用完整、未分片的验证折，不受调试批次数限制；`fast_dev_run` 不生成 OOF。普通验证和测试只返回指标。自定义指标实现 `update(loss, logits, targets)` 和 `compute(sync_dist=True)`；`sync_dist=False` 时不得执行跨进程同步。`cv/mean` 是各折主指标的平均值，不代表合并样本后重新计算的 AUC 等非线性指标。
 
-`predict_one_epoch` 和 OOF 共用 `predictions_from_logits`。当前样例仍按单标签分类划分数据并导出类别概率。回归、分割等任务还需按输出格式调整数据划分、推理输入和导出逻辑。
+`predict_one_epoch` 和 OOF 共用 `predictions_from_logits`。分类输出 softmax 概率，单目标回归输出原始数值。图像预处理仍针对 MNIST，FiftyOne 错误分析仍需分类概率。
 
 ## 单模型与多折集成推理
 
-[inference.py](source/inference.py) 使用单进程。`cv_dir`、`ckpt_path`、`ckpt_paths` **三选一**。指定 `cv_dir` 时按 `cv_results.csv` 中记录的权重推理，不会把同一折的最佳权重和最后一轮重复计入。模型结构要与训练时一致。集成时先平均各模型的 softmax 概率，再选概率最大的类别。
+[inference.py](source/inference.py) 使用单进程。`cv_dir`、`ckpt_path`、`ckpt_paths` **三选一**。指定 `cv_dir` 时优先读取 `checkpoints.json`，关闭 OOF 也能推理，旧实验回退到 `cv_results.csv`，不会把同一折的最佳权重和最后一轮重复计入。模型结构要与训练时一致。分类集成平均各模型的 softmax 概率，回归集成平均原始预测值。
 
 ```bash
 # All recorded folds
@@ -594,7 +639,7 @@ python source/inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,log
 
 `train=false` 只加载已有权重计算测试指标，不创建优化器；必须提供 `ckpt_path`。需要导出预测概率时使用 `inference.py`。
 
-默认输出在 `logs/<run_id>/`。检查点位于 `checkpoints/`，其中 `last.ckpt` 是最后一轮，`epoch_*.ckpt` 按 `val/acc` 保留最佳轮次。训练后自动以最佳权重测试。无检查点回调时使用当前权重。
+默认输出在 `logs/<run_id>/`。`checkpoints/` 默认保留每个完整轮次。`best.ckpt` 旁的 `best.json` 记录从 0 开始的 `epoch`、终端显示的 `epoch_number`、步数、折号、监控指标、分数、验证损失及当次指标。分数相同时保留先前的最佳权重。`best.ckpt` 在验证改善时更新，轮中最佳仅保存权重。`last.ckpt` 在每轮结束时更新，即使该轮没有验证也可用于续训。`save_weights_only=true` 不支持完整续训。定期存档从 0 编号，例如每 5 轮保存的第一份是 `epoch_004.ckpt`。`keep_last_n` 只限制定期存档，不影响最优权重。续训建议另建目录，`output_policy=overwrite` 允许覆盖但不会清空历史文件。
 
 ```bash
 python source/train.py trainer.max_epochs=1 hydra.run.dir=logs/example
@@ -612,9 +657,9 @@ python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt trainer.max_
 | --- | --- |
 | `train` / `train=false`、设备迁移、自动优化、精度、梯度裁剪 | [engine.py](source/engine/engine.py) 的 `train_one_epoch`、`valid_one_epoch` 与 [train.py](source/train.py) |
 | `LightningModule`、训练/验证/测试步骤、优化器 | [model.py](source/models/model.py) 的 `MNISTModule(nn.Module)`；前向传播返回 logits，单轮函数计算损失和准确率 |
-| `LightningDataModule`、`save_hyperparameters` | [mnist_datamodule.py](source/dataset/mnist_datamodule.py) 的普通 Python 类和显式参数，保留 `prepare_data/setup/teardown` 与三个加载器 |
+| `LightningDataModule`、`save_hyperparameters` | [dataset.py](source/dataset/dataset.py) 的普通 Python 类和显式参数，保留 `prepare_data/setup/teardown` 与三个加载器 |
 | `self.log`、`MeanMetric`、`Accuracy`、`MaxMetric` | `ClassificationMetrics` 用样本数加权，跨进程先汇总再相除，提供 `metrics` 和 `val/acc_best` |
-| `ModelCheckpoint`、`EarlyStopping`、Rich 摘要与进度 | [callbacks.py](source/engine/callbacks.py)；早停按验证检查次数计数，Top-K 按轮末指标保存 |
+| `ModelCheckpoint`、`EarlyStopping`、Rich 摘要与进度 | [callbacks.py](source/engine/callbacks.py)；早停按验证检查次数计数，Top-K 按验证指标保存 |
 | 日志和超参数 | [loggers.py](source/engine/loggers.py)、[logging_utils.py](source/utils/logging_utils.py)；由 入口脚本通过 `ExitStack` 统一关闭 |
 | `seed_everything`、DDP、主进程日志 | [seed.py](source/utils/seed.py)、[distributed.py](source/engine/distributed.py)、[pylogger.py](source/utils/pylogger.py) |
 
@@ -644,7 +689,7 @@ ruff format --check .
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.6.0},
+  version = {0.6.1},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

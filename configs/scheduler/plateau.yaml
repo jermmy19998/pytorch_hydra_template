@@ -1,5 +1,9 @@
-_target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+_target_: timm.scheduler.plateau_lr.PlateauLRScheduler
 monitor: val/loss
 mode: min
 factor: 0.1
 patience: 10
+warmup_epochs: 0
+warmup_lr: 0.000001
+min_lr: 0.0
+interval: epoch

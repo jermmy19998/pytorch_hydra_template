@@ -221,3 +221,32 @@ def test_oof_requires_folds(cfg_train):
     cfg_train.oof = True
     with pytest.raises(ValueError, match="requires fold training"):
         train(cfg_train)
+
+
+def test_scalar_regression_oof_and_inference(tiny_mnist, tmp_path):
+    from hydra import compose, initialize
+
+    with initialize(version_base="1.3", config_path="../configs"):
+        opts = ["task=regression", f"paths.data_dir={tiny_mnist}", f"paths.output_dir={tmp_path}"]
+        cfg = compose(
+            config_name="train",
+            return_hydra_config=True,
+            overrides=[
+                *opts,
+                "data.folds=all",
+                "data.num_folds=2",
+                "data.batch_size=8",
+                "trainer.max_epochs=1",
+            ],
+        )
+        HydraConfig().set_config(cfg)
+        metrics, _ = train(cfg)
+        predictions = rows(tmp_path / "oof.csv")
+        assert len(predictions) == 32
+        assert set(predictions[0]) == {"sample_id", "fold", "target", "prediction"}
+        errors = torch.tensor([float(r["prediction"]) - float(r["target"]) for r in predictions])
+        torch.testing.assert_close(metrics["oof/rmse"], errors.square().mean().sqrt())
+        torch.testing.assert_close(metrics["oof/mae"], errors.abs().mean())
+        config = compose(config_name="inference", overrides=[*opts, f"cv_dir={tmp_path}"])
+        assert inference(config).shape == (32,)
+        assert set(rows(tmp_path / "predictions.csv")[0]) == {"sample_id", "prediction"}

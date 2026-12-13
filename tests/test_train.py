@@ -72,7 +72,7 @@ def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
         "trainer=ddp_sim",
         "logger=csv",
         "data.batch_size=16",
-        "data.train_val_test_split=[32,15,17]",
+        "data.train_val_test_split=[24,8,32]",
         f"paths.data_dir={tiny_mnist.as_posix()}",
     ]
     results = []
@@ -119,7 +119,7 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
 
     files = os.listdir(tmp_path / "checkpoints")
     assert "last.ckpt" in files
-    assert "epoch_000.ckpt" in files
+    assert "best.ckpt" in files
 
     with open_dict(cfg_train):
         cfg_train.ckpt_path = str(tmp_path / "checkpoints" / "last.ckpt")
@@ -128,7 +128,7 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
     metric_dict_2, _ = train(cfg_train)
 
     files = os.listdir(tmp_path / "checkpoints")
-    assert "epoch_001.ckpt" in files
+    assert "best.ckpt" in files
     assert "epoch_002.ckpt" not in files
 
     assert metric_dict_1["train/acc"] < metric_dict_2["train/acc"]

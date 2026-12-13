@@ -28,11 +28,56 @@ def collect_rng(device):
     return states
 
 
+def resume_signature(cfg, world_size):
+    """Compare update semantics before restoring optimizer or random streams."""
+    from omegaconf import OmegaConf
+
+    keys = (
+        "task",
+        "seed",
+        "ema",
+        "ema_decay",
+        "swa",
+        "swa_start",
+        "model",
+        "optimizer",
+        "loss",
+        "scheduler",
+        "metric",
+    )
+    settings = {
+        key: OmegaConf.to_container(cfg[key], resolve=True)
+        if OmegaConf.is_config(cfg[key])
+        else cfg[key]
+        for key in keys
+        if key in cfg
+    }
+    settings["world_size"] = world_size
+    settings["data"] = {k: cfg.data.get(k) for k in ("batch_size", "seed", "_target_")}
+    settings["trainer"] = {
+        k: cfg.trainer.get(k)
+        for k in (
+            "precision",
+            "accumulate_grad_batches",
+            "gradient_clip_val",
+            "limit_train_batches",
+            "sync_batchnorm",
+            "check_val_every_n_epoch",
+            "val_check_interval",
+            "limit_val_batches",
+            "overfit_batches",
+        )
+    }
+    return settings
+
+
 def checkpoint_state(
     weights_only=False,
     *,
     run=None,
     rank_rng=None,
+    average=None,
+    signature=None,
     model,
     epoch,
     global_step,
@@ -47,7 +92,9 @@ def checkpoint_state(
     device,
 ):
     state = {
-        "state_dict": model.state_dict(),
+        "state_dict": (
+            average.module if average is not None and average.n_averaged.item() else model
+        ).state_dict(),
         "epoch": epoch,
         "global_step": global_step,
     }
@@ -58,6 +105,12 @@ def checkpoint_state(
     if rank_rng is None:
         rank_rng = [_local_rng(device)]
     state.update(
+        signature=signature,
+        raw_model=model.state_dict() if average is not None else None,
+        average=average.state_dict() if average is not None else None,
+        plateau=scheduler.lr_scheduler.state_dict()
+        if hasattr(scheduler, "lr_scheduler")
+        else None,
         optimizer=optimizer.state_dict(),
         scheduler=scheduler.state_dict() if scheduler else None,
         scaler=scaler.state_dict(),
@@ -80,24 +133,83 @@ def load_weights(model, path):
 
 
 def resume_checkpoint(
-    path, *, model, optimizer, scheduler, scaler, data, early, checkpoint, device, monitor, mode
+    path,
+    *,
+    model,
+    optimizer,
+    scheduler,
+    scaler,
+    data,
+    early,
+    checkpoint,
+    device,
+    monitor,
+    mode,
+    average=None,
+    signature=None,
+    strict=True,
 ):
     state = load_weights(model, path)
     if "optimizer" not in state:
         raise ValueError("Resume requires a full native checkpoint, not weights alone")
     if (state.get("monitor", "val/acc"), state.get("mode", "max")) != (monitor, mode):
         raise ValueError("Resume requires the same metric monitor and mode")
+    if strict:
+        previous = state.get("signature")
+        if previous is not None and previous != signature:
+            changed = [key for key in previous if previous[key] != signature.get(key)]
+            raise ValueError(f"Resume settings differ: {changed}")
+        if len(state.get("rank_rng", [state])) != (
+            dist.get_world_size() if dist.is_initialized() else 1
+        ):
+            raise ValueError("Resume world size differs")
+        digest = state.get("run", {}).get("data_sha256")
+        if digest and (not hasattr(data, "fingerprint") or data.fingerprint() != digest):
+            raise ValueError("Resume dataset fingerprint differs")
+    if state.get("raw_model") is not None:
+        model.load_state_dict(state["raw_model"])
+    if average is not None:
+        if state.get("average") is None:
+            raise ValueError("Checkpoint has no matching averaged model")
+        average.load_state_dict(state["average"])
     optimizer.load_state_dict(state["optimizer"])
     if scheduler and state["scheduler"] is not None:
+        if hasattr(scheduler, "t_initial") and "t_initial" not in state["scheduler"]:
+            raise ValueError(
+                "Legacy cosine state cannot be resumed with timm; use the original snapshot"
+            )
         scheduler.load_state_dict(state["scheduler"])
+        if hasattr(scheduler, "lr_scheduler"):
+            inner = state.get("plateau") or state["scheduler"]
+            if "num_bad_epochs" in inner:
+                scheduler.lr_scheduler.load_state_dict(inner)
     scaler.load_state_dict(state["scaler"])
     data.load_state_dict(state["data"])
     if early and state["early"]:
         early.best, early.wait = state["early"]
     if checkpoint and state["checkpoint"]:
         scores, best = state["checkpoint"]
-        checkpoint.scores = {p: v for p, v in scores.items() if Path(p).is_file()}
-        checkpoint.best_model_path = best if best in checkpoint.scores else ""
+
+        def relocated(p):
+            candidate = Path(path).resolve().parent / Path(p).name
+            return str(candidate) if candidate.is_file() else p
+
+        checkpoint.scores = {
+            relocated(p): v for p, v in scores.items() if Path(relocated(p)).is_file()
+        }
+        checkpoint.best_model_path = (
+            relocated(best)
+            if best and checkpoint.save_top_k and Path(relocated(best)).is_file()
+            else ""
+        )
+        if not checkpoint.best_model_path:
+            checkpoint.scores.clear()
+        elif scores and max(checkpoint.scores.values(), default=None) != max(scores.values()):
+            # The canonical best may have been copied without its ranked alias.
+            checkpoint.scores[checkpoint.best_model_path] = max(scores.values())
+        checkpoint.archives = [
+            relocated(p) for p in state.get("archives", []) if Path(relocated(p)).is_file()
+        ]
     streams = state.get("rank_rng", [state])
     rank = dist.get_rank() if dist.is_initialized() else 0
     stream = streams[rank % len(streams)]

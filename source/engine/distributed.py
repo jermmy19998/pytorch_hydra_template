@@ -61,6 +61,8 @@ def distributed_cli(main, *, worker):
     def entry(*args, **kwargs):
         # Accept pre-migration CLI overrides without passing training options to the model.
         overrides = fold_overrides(sys.argv[1:])
+        # Older scripts added trainer fields before they had YAML defaults.
+        overrides = ["+" + a if a.startswith("+trainer.") else a for a in overrides]
         if any(arg.lstrip("+").partition("=")[0] == "test" for arg in overrides):
             raise SystemExit(
                 "The test option was removed. Use oof=true/false for fold training "
@@ -126,6 +128,13 @@ def launch(cfg, execute):
         "callbacks",
         "paths",
         "train",
+        "task",
+        "ema",
+        "ema_decay",
+        "swa",
+        "swa_start",
+        "strict_resume",
+        "output_policy",
         "oof",
         "seed",
         "ckpt_path",

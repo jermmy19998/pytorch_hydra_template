@@ -1,12 +1,15 @@
-_target_: source.dataset.mnist_datamodule.MNISTDataModule
+_target_: source.dataset.dataset.MNISTDataModule
 data_dir: ${paths.data_dir}
 batch_size: 128 # Needs to be divisible by the number of devices (e.g., if in a distributed setup)
 train_val_test_split: [55_000, 5_000, 10_000]
 num_workers: 0
 pin_memory: False
-# null preserves the legacy split; a zero-based fold uses only official training examples.
+# A zero-based fold uses only official training examples.
 fold: null
 num_folds: 5
 fold_seed: 42
 split_seed: 42
 seed: ${oc.select:seed,null}
+
+split: official
+task: ${oc.select:task,classification}

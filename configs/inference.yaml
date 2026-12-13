@@ -2,6 +2,9 @@
 defaults:
   - _self_
   - model: mnist
+  - loss: cross_entropy
+  - metric: accuracy
+  - task: classification
   - trainer: default
   - paths: default
   - hydra: default
