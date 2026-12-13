@@ -6,7 +6,7 @@ from omegaconf import OmegaConf
 from source.utils import pylogger
 from source.utils.pylogger import rank_zero_only
 
-log = pylogger.RankedLogger(__name__, rank_zero_only=True)
+log = pylogger.RankedLogger(__name__, rank_zero_only=True, extra={"epoch_detail": True})
 
 
 def run_metadata(cfg):

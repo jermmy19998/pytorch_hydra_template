@@ -9,6 +9,7 @@ import torch
 from omegaconf import OmegaConf
 
 from source.utils.builders import build_data
+from source.utils.rich_utils import job_log_handler
 
 assigned_gpu = None
 
@@ -29,11 +30,18 @@ def fold_devices(cfg, folds):
     return mask.split(",")[:count] if mask else [str(i) for i in range(count)]
 
 
-def _bind_gpu(devices):
+def _bind_gpu(devices, log_path):
     global assigned_gpu
     assigned_gpu = devices.get()
     os.environ["CUDA_VISIBLE_DEVICES"] = assigned_gpu
-    logging.basicConfig(level=logging.INFO, format="[%(processName)s] %(message)s")
+    handlers = [logging.StreamHandler()]
+    if log_path:
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.set_name("file")
+        handlers.append(file_handler)
+    logging.basicConfig(
+        level=logging.INFO, format="[%(processName)s] %(message)s", handlers=handlers
+    )
 
 
 def _collect_fold(config):
@@ -63,7 +71,12 @@ def parallel_folds(jobs, devices):
         # Resolve Hydra paths in the parent, after assigning each fold its own directory.
         job = OmegaConf.masked_copy(job, [key for key in job if key != "hydra"])
         configs.append(OmegaConf.to_container(job, resolve=True))
+    handler = job_log_handler()
+    log_path = handler.baseFilename if handler else None
     with ProcessPoolExecutor(
-        max_workers=len(devices), mp_context=context, initializer=_bind_gpu, initargs=(slots,)
+        max_workers=len(devices),
+        mp_context=context,
+        initializer=_bind_gpu,
+        initargs=(slots, log_path),
     ) as pool:
         return list(pool.map(_collect_fold, configs))

@@ -83,7 +83,6 @@ def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
             if stage == "train"
             else [
                 "train=false",
-                "test=true",
                 f"ckpt_path={tmp_path.as_posix()}/train/checkpoints/last.ckpt",
             ]
         )
@@ -140,7 +139,6 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
 def test_checkpoint_only(tmp_path, cfg_train):
     """Testing saved weights should reproduce the score without another optimizer step."""
     HydraConfig().set_config(cfg_train)
-    cfg_train.test = True
     trained, _ = train(cfg_train)
     cfg_train.train = False
     cfg_train.ckpt_path = str(tmp_path / "checkpoints" / "last.ckpt")
@@ -154,6 +152,5 @@ def test_checkpoint_only(tmp_path, cfg_train):
 
 def test_checkpoint_required_for_test_only(cfg_train):
     cfg_train.train = False
-    cfg_train.test = True
     with pytest.raises(ValueError, match="ckpt_path"):
         train(cfg_train)

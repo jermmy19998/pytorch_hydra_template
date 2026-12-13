@@ -52,8 +52,8 @@ tags: ["dev"]
 # set False to skip model training
 train: True
 
-# evaluate on test set, using best model weights achieved during training
-test: True
+# By default, export held-out predictions after fold training only.
+oof: null
 
 # simply provide checkpoint path to resume training
 ckpt_path: null
@@ -63,20 +63,205 @@ seed: 42
 
 hydra:
   help:
-    header: |
-      Train a classifier
+    template: |
       Usage: python source/train.py [group=option] [key=value ...]
-        python source/train.py debug=fdr                         # one batch, no logging
-        python source/train.py trainer.max_epochs=5 data.batch_size=64
-        python source/train.py logger=csv,swanlab                # offline by default
-        python source/train.py logger=swanlab logger.swanlab.mode=online
-        python source/train.py train=false test=true ckpt_path=logs/example/checkpoints/last.ckpt
-        python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt
-        torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
-        python source/train.py -m optimizer.lr=0.001,0.003
-        python source/train.py optimizer=adamw scheduler=cosine loss.label_smoothing=0.1
-        python source/train.py fold=2 test=false seed=42
-        python source/train.py fold=0,3 test=false seed=42
-        python source/train.py fold=all parallel=true test=false seed=42  # one fold per GPU
-      --cfg job: print configuration without training
-      --hydra-help: Hydra options
+             torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
+
+      Options below describe the bundled presets. Defaults are in parentheses.
+      bool = true | false. Use ++key=value to add or override an optional key.
+      Select a preset before setting its fields. Use --cfg job to inspect the result.
+
+      [Presets]
+        data                  mnist (default)
+        model                 mnist (default)
+        trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
+        optimizer             adam (default) | adamw
+        scheduler             plateau (default) | cosine; use '~scheduler' to disable
+        loss                  cross_entropy (default)
+        metric                accuracy (default) | loss
+        callbacks             default | none | model_checkpoint | early_stopping |
+                              model_summary | rich_progress_bar
+        logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
+                              comet | mlflow | neptune | many_loggers (csv+tensorboard+wandb)
+                              logger=csv,swanlab combines loggers; -m sweeps them instead
+        experiment            omitted | example (overrides several training defaults)
+        debug                 omitted | default (1 epoch) | fdr (1 batch) | limit (subset) |
+                              overfit (3 batches) | profiler (timings); disables callbacks/loggers
+        hparams_search        omitted | mnist_optuna (requires the search extra)
+        paths, extras, hydra  default; local=default is optional and machine-specific
+
+      [Run and folds]
+        train                 bool (true); false evaluates ckpt_path without training
+        ckpt_path             null (default) | checkpoint path; resume/evaluate one split only
+        seed                  integer (42) | null to skip global seeding
+        tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
+        task_name             string (train); controls the log filename
+        run_id                string (generated from time, model, metric, seed, LR and batch size)
+        fold                  omit for the standard split | 2 | 0,3 | all (examples)
+                              IDs must be unique integers from 0 to data.num_folds - 1
+        data.folds            null (default) | all | list, e.g. 'data.folds=[0,3]'
+        data.fold             null (default) | one ID; legacy layout without fold_N/
+                              Choose only one of fold, data.fold and data.folds.
+        data.num_folds        integer >= 2 (5)
+        data.fold_seed        integer (42); keep fixed across folds
+        parallel              bool (false); one fold per visible GPU, no torchrun or DDP
+        oof                   null (auto: on only for fold training) | true | false
+                              Requires fold training when true. Does not toggle epoch validation.
+                              Fast dev runs skip OOF. No separate test switch.
+
+      [Dataset and model]
+        data.data_dir              directory (paths.data_dir)
+        data.batch_size            positive global integer (128), divisible by world size
+        data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
+        data.split_seed            integer (42); standard split only
+        data.seed                  integer | null (inherits seed); loader randomness
+        data.num_workers           integer >= 0 (0)
+        data.pin_memory            bool (false)
+        model.net.input_size       positive integer (784 for MNIST)
+        model.net.lin1_size        positive integer (64)
+        model.net.lin2_size        positive integer (128)
+        model.net.lin3_size        positive integer (64)
+        model.net.output_size      positive integer (10 classes for MNIST)
+
+      [Trainer]
+        trainer.accelerator              cpu (default) | auto | gpu | cuda | mps
+        trainer.devices                  1 (default) | auto | local torchrun process count
+        trainer.min_epochs               integer >= 0 (1); early stopping lower bound
+        trainer.max_epochs               positive integer (10)
+        trainer.check_val_every_n_epoch  positive integer (1)
+        trainer.default_root_dir         directory (paths.output_dir)
+        trainer.compile                  bool (false)
+        trainer.deterministic            bool (false); takes priority over benchmark
+        trainer.benchmark                bool (false); cuDNN benchmarking
+        ++trainer.strategy               auto (default) | ddp (requires torchrun)
+        ++trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
+        ++trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
+                                         CPU maps FP16 to BF16
+        ++trainer.gradient_clip_val      null (default) | positive maximum gradient norm
+        ++trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
+        ++trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
+        ++trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
+        ++trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
+        ++trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
+        ++trainer.fast_dev_run           bool (false); true runs one batch per stage
+        ++trainer.detect_anomaly         bool (false)
+        ++trainer.profiler               null (off) | simple
+
+      [Optimization and metrics]
+        optimizer.lr              number >= 0 (0.001)
+        optimizer.weight_decay    number >= 0 (adam: 0.0, adamw: 0.01)
+        scheduler.monitor         plateau: logged metric key (val/loss)
+        scheduler.mode            plateau: min (default) | max
+        scheduler.factor          plateau: multiplier in [0,1) (0.1)
+        scheduler.patience        plateau: integer >= 0 (10)
+        scheduler.T_max           cosine: positive integer (trainer.max_epochs)
+        loss.label_smoothing      number in [0,1] (0.0)
+        metric.monitor            val/acc (accuracy) | val/loss (loss) | custom val/<key>
+        metric.mode               max (accuracy) | min (loss)
+        metric.meter._partial_    true (required for the device-aware meter factory)
+        ++optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+        Legacy aliases: model.optimizer.*, model.scheduler.*, model.compile map to
+        optimizer.*, scheduler.*, trainer.compile respectively.
+
+      [Callbacks: defaults below use callbacks=default]
+        callbacks.rich_progress_bar.live             bool (true); false keeps summaries only
+        callbacks.model_summary.max_depth            -1 (all) | integer >= 0
+        callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
+        callbacks.model_checkpoint.filename          template (epoch_{epoch:03d}) | null
+        callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
+        callbacks.model_checkpoint.mode              min | max (metric.mode)
+        callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
+        callbacks.model_checkpoint.save_last         bool (true) | null (off)
+        callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
+        callbacks.model_checkpoint.every_n_epochs    null (every eligible epoch) | positive integer
+        callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
+        callbacks.model_checkpoint.verbose           bool (false)
+        callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
+        callbacks.early_stopping.mode                min | max (metric.mode)
+        callbacks.early_stopping.patience            integer >= 0 (100 validation checks)
+        callbacks.early_stopping.min_delta           number (0.0)
+        callbacks.early_stopping.strict              bool (true)
+        callbacks.early_stopping.check_finite        bool (true)
+        callbacks.early_stopping.stopping_threshold  null (off) | number
+        callbacks.early_stopping.divergence_threshold  null (off) | number
+        callbacks.early_stopping.check_on_train_epoch_end  null (auto) | true | false
+        callbacks.early_stopping.verbose             bool (false)
+
+      [Logger fields: select the matching logger first; external SDKs are optional]
+        logger.csv.save_dir                  directory (paths.output_dir)
+        logger.csv.name                      subdirectory (csv/)
+        logger.csv.prefix                    string (empty)
+        logger.swanlab.mode                  offline (default) | online | local | disabled
+        logger.swanlab.project               string (torch-hydra-template)
+        logger.swanlab.name                  string | null (auto)
+        logger.swanlab.workspace             string | null (default)
+        logger.swanlab.log_dir               directory (output_dir/swanlog)
+        logger.swanlab.tags                  string list (tags)
+        logger.swanlab.job_type              string (task_name)
+        logger.wandb.save_dir                directory (paths.output_dir)
+        logger.wandb.offline                 bool (false)
+        logger.wandb.id                      string | null (new run)
+        logger.wandb.project                 string (torch-hydra-template)
+        logger.wandb.group                   string (empty)
+        logger.wandb.tags                    string list ([])
+        logger.wandb.job_type                string (empty)
+        logger.tensorboard.save_dir          directory (output_dir/tensorboard)
+        logger.tensorboard.prefix            string (empty)
+        logger.aim.repo                      directory (paths.root_dir)
+        logger.aim.experiment                string | null (default)
+        logger.aim.system_tracking_interval  seconds (10)
+        logger.aim.log_system_params         bool (true)
+        logger.aim.capture_terminal_logs     bool (false)
+        logger.comet.project_name            string (torch-hydra-template)
+        logger.comet.offline                 bool (false)
+        logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
+        logger.mlflow.tags                   mapping | null (default)
+        ++logger.mlflow.experiment_name      string (default)
+        logger.neptune.project               workspace/project string
+
+      [Paths, display and custom components]
+        paths.root_dir             project directory (PROJECT_ROOT)
+        paths.data_dir             dataset directory (root_dir/data)
+        paths.log_dir              experiment directory (root_dir/logs)
+        paths.output_dir           runtime output directory; prefer hydra.run.dir
+        paths.work_dir             working directory (Hydra runtime cwd)
+        extras.ignore_warnings     bool (false)
+        extras.enforce_tags        bool (true)
+        extras.print_config        bool (true)
+        data._target_, model._target_, model.net._target_, optimizer._target_,
+        scheduler._target_, loss._target_, metric.meter._target_, callbacks.<name>._target_,
+        logger.<name>._target_     importable Python class or factory; extra keys depend on it
+
+      [Hydra and sweeps]
+        hydra.run.dir              output directory (logs/<run_id>)
+        hydra.sweep.dir            sweep directory (logs/sweep_<timestamp>)
+        hydra.sweep.subdir         trial directory template (job number and run ID)
+        hydra.job_logging.root.level  DEBUG | INFO (default) | WARNING | ERROR | CRITICAL
+        hydra.job_logging.handlers.file.filename  log path (output_dir/<task_name>.log)
+        With hparams_search=mnist_optuna:
+        hydra.sweeper.direction    minimize | maximize (from metric.mode)
+        hydra.sweeper.n_trials     positive integer (20)
+        hydra.sweeper.n_jobs       positive integer (1)
+        hydra.sweeper.storage      storage URL | null (in memory)
+        hydra.sweeper.study_name   string | null (auto)
+        hydra.sweeper._target_     sweeper class (OptunaSweeper)
+        hydra.sweeper.sampler._target_  sampler class (TPESampler)
+        hydra.sweeper.sampler.seed  integer (1234)
+        hydra.sweeper.sampler.n_startup_trials  integer >= 0 (10)
+        hydra.sweeper.params       search expressions: optimizer.lr, data.batch_size,
+                                   model.net.lin1_size, model.net.lin2_size, model.net.lin3_size
+
+      [Command flags]
+        -h, --help                 this reference
+        -c, --cfg job|hydra|all    show configuration without running; --resolve expands values
+        -p, --package NAME         select a config subtree with --cfg
+        -r, --run                  single run (default)
+        -m, --multirun             sweep, e.g. -m optimizer.lr=0.001,0.003
+        -cp, --config-path PATH    replace the config search path
+        -cn, --config-name NAME    select a config (train)
+        -cd, --config-dir PATH     add a config directory
+        -i, --info                 all | config | defaults | defaults-tree | plugins | searchpath
+        -sc, --shell-completion    install=bash | uninstall=bash | install=fish | uninstall=fish
+        --experimental-rerun PATH  rerun a saved Hydra job
+        --version                  Hydra version
+        --hydra-help               Hydra flags and plugin-specific groups

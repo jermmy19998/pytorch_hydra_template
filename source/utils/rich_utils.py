@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -6,12 +7,39 @@ import rich.syntax
 import rich.tree
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf, open_dict
+from rich.console import Console
 from rich.prompt import Prompt
+from rich.text import Text
 
 from source.utils import pylogger
 from source.utils.pylogger import rank_zero_only
 
 log = pylogger.RankedLogger(__name__, rank_zero_only=True)
+
+
+def job_log_handler():
+    """Find the Hydra job log, not third-party or test capture handlers."""
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.FileHandler) and handler.name == "file":
+            return handler
+    return None
+
+
+def print_report(content, *, console=None, soft_wrap=False):
+    """Mirror permanent Rich output to the job log without terminal control codes."""
+    console = console or rich.get_console()
+    console.print(content, soft_wrap=soft_wrap)
+    handler = job_log_handler()
+    if handler is None:
+        return
+    handler.acquire()
+    try:
+        plain = Console(
+            file=handler.stream, width=console.width, force_terminal=False, color_system=None
+        )
+        plain.print(content, soft_wrap=soft_wrap)
+    finally:
+        handler.release()
 
 
 @rank_zero_only
@@ -37,8 +65,9 @@ def print_config_tree(
     :param resolve: Whether to resolve reference fields of DictConfig. Default is ``False``.
     :param save_to_file: Whether to export config to the hydra output folder. Default is ``False``.
     """
-    style = "dim"
-    tree = rich.tree.Tree("CONFIG", style=style, guide_style=style)
+    tree = rich.tree.Tree(
+        Text("CONFIG", style="bold bright_yellow"), style="bright_white", guide_style="bright_cyan"
+    )
 
     queue = []
 
@@ -55,7 +84,7 @@ def print_config_tree(
 
     # generate config tree from queue
     for field in queue:
-        branch = tree.add(field, style=style, guide_style=style)
+        branch = tree.add(Text(field, style="bold bright_cyan"))
 
         config_group = cfg[field]
         if isinstance(config_group, DictConfig):
@@ -63,10 +92,14 @@ def print_config_tree(
         else:
             branch_content = str(config_group)
 
-        branch.add(rich.syntax.Syntax(branch_content, "yaml"))
+        branch.add(
+            rich.syntax.Syntax(
+                branch_content, "yaml", theme="ansi_dark", background_color="default"
+            )
+        )
 
     # print config tree
-    rich.print(tree)
+    print_report(tree)
 
     # save config tree to file
     if save_to_file:

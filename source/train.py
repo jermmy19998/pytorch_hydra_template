@@ -55,7 +55,11 @@ log = logging.getLogger(__name__)
 @with_folds
 def train(cfg: DictConfig):
     """Train and optionally test a fresh model for each selected split."""
-    if not cfg.train and cfg.test and not cfg.get("ckpt_path"):
+    fold_training = cfg.train and cfg.data.get("fold") is not None
+    export_oof = fold_training if cfg.get("oof") is None else cfg.oof
+    if export_oof and not fold_training:
+        raise ValueError("oof=true requires fold training, e.g. fold=all or fold=0")
+    if not cfg.train and not cfg.get("ckpt_path"):
         raise ValueError("Testing without training requires ckpt_path")
     primary = current_rank() == 0
     with ExitStack() as stack, ExitStack() as training:
@@ -72,6 +76,8 @@ def train(cfg: DictConfig):
         criterion = build_loss(cfg.loss, device)
         meter = hydra.utils.instantiate(cfg.metric.meter)
         progress = find_callback(callbacks, RichProgressBar) if primary else None
+        if progress:
+            stack.enter_context(progress.display(cfg.data.get("fold"), cfg.get("parallel", False)))
         profile = primary and options.get("profiler")
         path = cfg.get("ckpt_path")
         metrics = {}
@@ -84,12 +90,15 @@ def train(cfg: DictConfig):
                 record_metrics(stage, scores, epoch=epoch, step=global_step, loggers=loggers)
             )
 
+            if progress:
+                progress.record(stage, scores)
+
         def score(loader, stage):
             count = batch_count(loader, batch_limit(options, stage))
             started = perf_counter()
             scores = engine.valid_one_epoch(
                 model,
-                batches(loader, count, progress, f"{stage} {epoch}"),
+                batches(loader, count, progress, stage),
                 criterion,
                 device,
                 amp_dtype=dtype,
@@ -168,7 +177,11 @@ def train(cfg: DictConfig):
                     network.train()
                 return should_stop
 
-            for epoch in range(start, 1 if fast else options.max_epochs):
+            epochs = 1 if fast else options.max_epochs
+            for epoch in range(start, epochs):
+                if progress:
+                    progress.begin_epoch(epoch, epochs, optimizer.param_groups[0]["lr"])
+                    previous_best = checkpoint.best_model_path if checkpoint else None
                 set_loader_epoch(train_loader, epoch)
                 set_loader_epoch(val_loader, epoch)
                 started = perf_counter()
@@ -177,7 +190,7 @@ def train(cfg: DictConfig):
                 mid_epoch = validate_epoch and interval < train_count
                 scores = engine.train_one_epoch(
                     network,
-                    batches(train_loader, train_count, progress, f"train {epoch}"),
+                    batches(train_loader, train_count, progress, "train"),
                     criterion,
                     optimizer,
                     device,
@@ -213,13 +226,20 @@ def train(cfg: DictConfig):
                             **checkpoint_args,
                         ),
                     )
+                if progress:
+                    progress.end_epoch(
+                        perf_counter() - started,
+                        checkpoint and checkpoint.best_model_path != previous_best,
+                    )
                 if profile:
                     log.info("Epoch %d took %.3f s", epoch, perf_counter() - started)
                 if should_stop:
                     break
 
             path = checkpoint.best_model_path if checkpoint else None
-            if cfg.data.get("fold") is not None and primary and not fast:
+            if progress and path:
+                progress.show_checkpoint(path)
+            if export_oof and primary and not fast:
                 if path:
                     load_weights(model, path)
                 else:
@@ -238,7 +258,7 @@ def train(cfg: DictConfig):
                 record("oof", oof_scores)
             training.close()  # Tear down training data before testing.
 
-        if cfg.test:
+        if not fold_training:
             if world_size() > 1:
                 paths = [path]
                 dist.broadcast_object_list(paths, src=0)

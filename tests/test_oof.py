@@ -26,7 +26,6 @@ def configure(cfg, tiny_mnist, folds):
     cfg.data.folds = folds
     cfg.data.data_dir = str(tiny_mnist)
     cfg.data.batch_size = 8
-    cfg.test = False
     cfg.trainer.limit_train_batches = 1.0
     cfg.trainer.limit_val_batches = 1.0
 
@@ -35,6 +34,7 @@ def configure(cfg, tiny_mnist, folds):
 def test_fold_selection_and_oof(cfg_train, tiny_mnist, tmp_path, folds):
     configure(cfg_train, tiny_mnist, folds)
     metrics, objects = train(cfg_train)
+    assert not any(key.startswith("test/") for key in metrics)
     assert cfg_train.data.fold is None
     if len(folds) == 1:
         assert objects["cfg"].data.fold == folds[0]
@@ -206,3 +206,18 @@ def test_oof_calls_validation_on_full_fold(cfg_train, tiny_mnist, tmp_path, monk
     assert state["best_score"] == pytest.approx(metrics["val/loss"].item())
     assert len(rows(tmp_path / "oof.csv")) == 7
     assert rows(tmp_path / "cv_results.csv")[0]["oof/custom"] == "0.75"
+
+
+def test_fold_without_oof(cfg_train, tiny_mnist, tmp_path):
+    configure(cfg_train, tiny_mnist, [0])
+    cfg_train.oof = False
+    metrics, _ = train(cfg_train)
+    assert "test/acc" not in metrics and "val/acc" in metrics
+    assert not list(tmp_path.rglob("oof.csv"))
+    assert not (tmp_path / "cv_summary.json").exists()
+
+
+def test_oof_requires_folds(cfg_train):
+    cfg_train.oof = True
+    with pytest.raises(ValueError, match="requires fold training"):
+        train(cfg_train)

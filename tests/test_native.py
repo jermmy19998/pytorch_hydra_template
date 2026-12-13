@@ -65,7 +65,6 @@ def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path, tiny_mnist):
     cfg_train.data.batch_size = 16
     cfg_train.data.num_workers = 2
     HydraConfig().set_config(cfg_train)
-    cfg_train.test = False
     cfg_train.trainer.max_epochs = 2
     cfg_train.trainer.limit_train_batches = 2
     cfg_train.trainer.limit_val_batches = 1
@@ -218,3 +217,59 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
             )
             assert not any(n.startswith("configs/local/") for n in archive.namelist())
     assert len(list(tmp_path.glob("*/run.json"))) == 2
+
+
+def test_compact_progress(capsys):
+    from source.engine.callbacks import RichProgressBar
+
+    progress = RichProgressBar(live=False)
+    with progress.display(fold=0):
+        progress.begin_epoch(0, 2, 0.001)
+        assert list(progress.wrap(range(2), 2, "train")) == [0, 1]
+        progress.record("train", {"loss": 0.123456})
+        progress.record("val", {"f1": 0.9, "f1_best": 0.9})
+        progress.end_epoch(2.1, True)
+        progress.begin_epoch(1, 2, 0.0005)
+        progress.record("train", {"loss": 0.1})
+        progress.end_epoch(1.0, False)
+        progress.record("oof", {"f1": 0.9})
+    first, second, oof = capsys.readouterr().out.splitlines()
+    assert first.startswith("Fold 0 | Epoch 01/02 | Train loss=0.1235 | Valid f1=0.9000 |")
+    assert first.endswith(" | 🏆 Best")
+    assert second.endswith("1.0s |")
+    assert "Valid" not in second and "🏆" not in second
+    assert oof == "📊 Fold 0 | OOF | f1=0.9000"
+
+
+def test_training_log_matches_terminal(tmp_path, tiny_mnist):
+    import re
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "source/train.py",
+            "fold=0",
+            "trainer.max_epochs=2",
+            "data.batch_size=8",
+            f"paths.data_dir={tiny_mnist}",
+            f"hydra.run.dir={tmp_path}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=90,
+    )
+    terminal = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    saved = (tmp_path / "train.log").read_text(encoding="utf-8")
+    assert "\x1b" not in saved and "epoch=0 step=" not in saved
+    for marker in (
+        "Total",
+        "Fold 0 | Epoch 01/02",
+        "Fold 0 | Epoch 02/02",
+        "Best checkpoint:",
+        "OOF |",
+    ):
+        lines = [line for line in terminal.splitlines() if marker in line]
+        assert len(lines) == 1 and saved.splitlines().count(lines[0]) == 1

@@ -61,6 +61,11 @@ def distributed_cli(main, *, worker):
     def entry(*args, **kwargs):
         # Accept pre-migration CLI overrides without passing training options to the model.
         overrides = fold_overrides(sys.argv[1:])
+        if any(arg.lstrip("+").partition("=")[0] == "test" for arg in overrides):
+            raise SystemExit(
+                "The test option was removed. Use oof=true/false for fold training "
+                "or train=false ckpt_path=... for checkpoint evaluation."
+            )
         # Preserve Hydra's Cartesian logger sweep in multirun mode.
         if not {"-m", "--multirun"}.intersection(overrides):
             overrides = [
@@ -121,7 +126,7 @@ def launch(cfg, execute):
         "callbacks",
         "paths",
         "train",
-        "test",
+        "oof",
         "seed",
         "ckpt_path",
     )

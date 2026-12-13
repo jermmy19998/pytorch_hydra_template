@@ -14,6 +14,7 @@ def test_train_config(cfg_train: DictConfig) -> None:
     assert cfg_train.data
     assert cfg_train.model
     assert cfg_train.trainer
+    assert "oof" in cfg_train and "test" not in cfg_train
 
     HydraConfig().set_config(cfg_train)
 
@@ -65,3 +66,40 @@ def test_logger_shorthand(monkeypatch):
     assert entry() == ["logger=[csv,swanlab]", "data.folds=[0,3]"]
     monkeypatch.setattr(sys, "argv", ["train", "-m", "logger=csv,swanlab"])
     assert entry() == ["-m", "logger=csv,swanlab"]
+
+
+def test_train_help_covers_presets_and_matches_readmes():
+    """Keep the CLI reference in sync with shipped config keys and both READMEs."""
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    configs = root / "configs"
+    train = yaml.safe_load((configs / "train.yaml").read_text(encoding="utf-8"))
+    help_text = train["hydra"]["help"]["template"]
+    presets = help_text.split("[Run and folds]")[0]
+
+    def check_fields(node, prefix):
+        for key, value in node.items():
+            if key in {"defaults", "_target_", "hydra"}:
+                continue
+            path = f"{prefix}{key}"
+            if isinstance(value, dict):
+                check_fields(value, path + ".")
+            else:
+                assert path in help_text, path
+
+    check_fields(train, "")
+    for file in configs.glob("*/*.yaml"):
+        group = file.parent.name
+        if group in {"local", "hydra"}:
+            continue
+        assert file.stem in presets
+        source = file.read_text(encoding="utf-8")
+        prefix = "" if "@package _global_" in source else group + "."
+        check_fields(yaml.safe_load(source) or {}, prefix)
+    for name in ("README.md", "README.zh-CN.md"):
+        readme = (root / name).read_text(encoding="utf-8")
+        for section in help_text.split("\n[")[1:]:
+            assert section.split("]\n", 1)[1].rstrip() in readme

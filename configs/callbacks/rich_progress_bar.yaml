@@ -1,3 +1,4 @@
 
 rich_progress_bar:
   _target_: source.engine.callbacks.RichProgressBar
+  live: true

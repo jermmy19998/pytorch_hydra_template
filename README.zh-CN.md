@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.5.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.6.0</h1>
 
 <div align="center">
 
@@ -42,33 +42,315 @@ git clone https://github.com/jermmy19998/pytorch_hydra_template.git
 cd pytorch_hydra_template
 ```
 
-以下示例均使用 Linux Bash。请在仓库根目录运行，使用 Python 3.11 或 3.12。已有环境时，激活后即可运行训练命令。
+在仓库根目录使用 Linux Bash，以下环境**二选一**。两种方式都会通过 `requirements.txt` 安装项目及 `dev`、`search` 依赖。
+
+每组最后一条命令用于安装 SwanLab 实验跟踪和 FiftyOne 可视化依赖。只用 CSV 训练和离线错误报告（`launch=false`）时可以跳过。
+
+### uv
 
 ```bash
-python3 -m venv .venv
+uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+uv pip install -r requirements.txt
+# Optional: experiment tracking and visual error analysis
+uv pip install -e ".[swanlab,fiftyone]"
+```
+
+### Conda
+
+```bash
+conda env create -f environment.yaml
+conda activate torch-hydra
+# Optional: experiment tracking and visual error analysis
+python -m pip install -e ".[swanlab,fiftyone]"
+```
+
+### 验证安装
+
+```bash
+python -m pip check
+python source/train.py --help
 python source/train.py debug=fdr
 python source/train.py trainer.max_epochs=1 logger=csv seed=0
 ```
 
-也可用 `conda env create -f environment.yaml` 创建环境。依赖及命令入口统一定义在 `pyproject.toml`。安装后（包括目录迁移后重新安装），在虚拟环境中可从仓库外运行 `train_command` 和 `inference_command`，分别对应 `source/train.py` 和 `source/inference.py`。在仓库根目录也可以用 `python -m source.train` 和 `python -m source.inference`。
+依赖和命令入口定义在 `pyproject.toml`。移动项目目录后需重新安装可编辑包。安装后可在仓库外运行 `train_command`、`inference_command` 和 `analyze_command`。
 
 首次运行会下载 MNIST 至 `data/`。默认在 CPU 上训练 10 轮，batch size 为 128，Adam 初始学习率为 0.001。为保持旧实验可比性，仍按种子 42 合并并重新划分 70,000 个样本（55,000 / 5,000 / 10,000）。**这不是 MNIST 官方测试划分**，不应与官方测试集结果直接比较。
 
 ## 命令行帮助
 
-训练和推理两个入口均支持 `-h`、`--help`。帮助会显示示例、可选配置组和当前配置，不会启动训练或下载数据。安装项目后也可以使用 `train_command --help` 和 `inference_command --help`。
+`python source/train.py --help` 列出训练入口的内置参数、可选值、默认值和范围。用 `--cfg job` 查看覆盖参数后实际生效的配置。
 
 ```bash
 python source/train.py --help
 python source/inference.py --help
+python source/analyze.py --help
 python source/train.py --cfg job trainer=ddp logger=swanlab
 python source/train.py --hydra-help
 torchrun --help
 ```
 
 `--cfg job` 只打印合并后的任务配置，适合在训练前检查参数。`--hydra-help` 查看 Hydra 的参数，`torchrun --help` 查看进程启动选项。
+
+### 训练参数完整速查
+
+展开各组可查看与 `train.py --help` 一致的全部内置参数。`|` 表示可选值，`bool` 表示 `true` 或 `false`，括号内标明默认值或用途。`++` 可新增或覆盖参数；切换预设后默认值可能改变。自定义组件的额外参数由对应构造函数决定。
+
+<details>
+<summary>配置预设</summary>
+
+```text
+  data                  mnist (default)
+  model                 mnist (default)
+  trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
+  optimizer             adam (default) | adamw
+  scheduler             plateau (default) | cosine; use '~scheduler' to disable
+  loss                  cross_entropy (default)
+  metric                accuracy (default) | loss
+  callbacks             default | none | model_checkpoint | early_stopping |
+                        model_summary | rich_progress_bar
+  logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
+                        comet | mlflow | neptune | many_loggers (csv+tensorboard+wandb)
+                        logger=csv,swanlab combines loggers; -m sweeps them instead
+  experiment            omitted | example (overrides several training defaults)
+  debug                 omitted | default (1 epoch) | fdr (1 batch) | limit (subset) |
+                        overfit (3 batches) | profiler (timings); disables callbacks/loggers
+  hparams_search        omitted | mnist_optuna (requires the search extra)
+  paths, extras, hydra  default; local=default is optional and machine-specific
+```
+
+</details>
+
+<details>
+<summary>实验与交叉验证</summary>
+
+```text
+  train                 bool (true); false evaluates ckpt_path without training
+  ckpt_path             null (default) | checkpoint path; resume/evaluate one split only
+  seed                  integer (42) | null to skip global seeding
+  tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
+  task_name             string (train); controls the log filename
+  run_id                string (generated from time, model, metric, seed, LR and batch size)
+  fold                  omit for the standard split | 2 | 0,3 | all (examples)
+                        IDs must be unique integers from 0 to data.num_folds - 1
+  data.folds            null (default) | all | list, e.g. 'data.folds=[0,3]'
+  data.fold             null (default) | one ID; legacy layout without fold_N/
+                        Choose only one of fold, data.fold and data.folds.
+  data.num_folds        integer >= 2 (5)
+  data.fold_seed        integer (42); keep fixed across folds
+  parallel              bool (false); one fold per visible GPU, no torchrun or DDP
+  oof                   null (auto: on only for fold training) | true | false
+                        Requires fold training when true. Does not toggle epoch validation.
+                        Fast dev runs skip OOF. No separate test switch.
+```
+
+</details>
+
+<details>
+<summary>数据集与模型</summary>
+
+```text
+  data.data_dir              directory (paths.data_dir)
+  data.batch_size            positive global integer (128), divisible by world size
+  data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
+  data.split_seed            integer (42); standard split only
+  data.seed                  integer | null (inherits seed); loader randomness
+  data.num_workers           integer >= 0 (0)
+  data.pin_memory            bool (false)
+  model.net.input_size       positive integer (784 for MNIST)
+  model.net.lin1_size        positive integer (64)
+  model.net.lin2_size        positive integer (128)
+  model.net.lin3_size        positive integer (64)
+  model.net.output_size      positive integer (10 classes for MNIST)
+```
+
+</details>
+
+<details>
+<summary>设备、精度与训练控制</summary>
+
+```text
+  trainer.accelerator              cpu (default) | auto | gpu | cuda | mps
+  trainer.devices                  1 (default) | auto | local torchrun process count
+  trainer.min_epochs               integer >= 0 (1); early stopping lower bound
+  trainer.max_epochs               positive integer (10)
+  trainer.check_val_every_n_epoch  positive integer (1)
+  trainer.default_root_dir         directory (paths.output_dir)
+  trainer.compile                  bool (false)
+  trainer.deterministic            bool (false); takes priority over benchmark
+  trainer.benchmark                bool (false); cuDNN benchmarking
+  ++trainer.strategy               auto (default) | ddp (requires torchrun)
+  ++trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
+  ++trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
+                                   CPU maps FP16 to BF16
+  ++trainer.gradient_clip_val      null (default) | positive maximum gradient norm
+  ++trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
+  ++trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
+  ++trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
+  ++trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
+  ++trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
+  ++trainer.fast_dev_run           bool (false); true runs one batch per stage
+  ++trainer.detect_anomaly         bool (false)
+  ++trainer.profiler               null (off) | simple
+```
+
+</details>
+
+<details>
+<summary>优化器、调度器、损失与指标</summary>
+
+```text
+  optimizer.lr              number >= 0 (0.001)
+  optimizer.weight_decay    number >= 0 (adam: 0.0, adamw: 0.01)
+  scheduler.monitor         plateau: logged metric key (val/loss)
+  scheduler.mode            plateau: min (default) | max
+  scheduler.factor          plateau: multiplier in [0,1) (0.1)
+  scheduler.patience        plateau: integer >= 0 (10)
+  scheduler.T_max           cosine: positive integer (trainer.max_epochs)
+  loss.label_smoothing      number in [0,1] (0.0)
+  metric.monitor            val/acc (accuracy) | val/loss (loss) | custom val/<key>
+  metric.mode               max (accuracy) | min (loss)
+  metric.meter._partial_    true (required for the device-aware meter factory)
+  ++optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+  Legacy aliases: model.optimizer.*, model.scheduler.*, model.compile map to
+  optimizer.*, scheduler.*, trainer.compile respectively.
+```
+
+</details>
+
+<details>
+<summary>进度条、模型保存与早停</summary>
+
+```text
+  callbacks.rich_progress_bar.live             bool (true); false keeps summaries only
+  callbacks.model_summary.max_depth            -1 (all) | integer >= 0
+  callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
+  callbacks.model_checkpoint.filename          template (epoch_{epoch:03d}) | null
+  callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
+  callbacks.model_checkpoint.mode              min | max (metric.mode)
+  callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
+  callbacks.model_checkpoint.save_last         bool (true) | null (off)
+  callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
+  callbacks.model_checkpoint.every_n_epochs    null (every eligible epoch) | positive integer
+  callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
+  callbacks.model_checkpoint.verbose           bool (false)
+  callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
+  callbacks.early_stopping.mode                min | max (metric.mode)
+  callbacks.early_stopping.patience            integer >= 0 (100 validation checks)
+  callbacks.early_stopping.min_delta           number (0.0)
+  callbacks.early_stopping.strict              bool (true)
+  callbacks.early_stopping.check_finite        bool (true)
+  callbacks.early_stopping.stopping_threshold  null (off) | number
+  callbacks.early_stopping.divergence_threshold  null (off) | number
+  callbacks.early_stopping.check_on_train_epoch_end  null (auto) | true | false
+  callbacks.early_stopping.verbose             bool (false)
+```
+
+</details>
+
+<details>
+<summary>实验记录器</summary>
+
+```text
+  logger.csv.save_dir                  directory (paths.output_dir)
+  logger.csv.name                      subdirectory (csv/)
+  logger.csv.prefix                    string (empty)
+  logger.swanlab.mode                  offline (default) | online | local | disabled
+  logger.swanlab.project               string (torch-hydra-template)
+  logger.swanlab.name                  string | null (auto)
+  logger.swanlab.workspace             string | null (default)
+  logger.swanlab.log_dir               directory (output_dir/swanlog)
+  logger.swanlab.tags                  string list (tags)
+  logger.swanlab.job_type              string (task_name)
+  logger.wandb.save_dir                directory (paths.output_dir)
+  logger.wandb.offline                 bool (false)
+  logger.wandb.id                      string | null (new run)
+  logger.wandb.project                 string (torch-hydra-template)
+  logger.wandb.group                   string (empty)
+  logger.wandb.tags                    string list ([])
+  logger.wandb.job_type                string (empty)
+  logger.tensorboard.save_dir          directory (output_dir/tensorboard)
+  logger.tensorboard.prefix            string (empty)
+  logger.aim.repo                      directory (paths.root_dir)
+  logger.aim.experiment                string | null (default)
+  logger.aim.system_tracking_interval  seconds (10)
+  logger.aim.log_system_params         bool (true)
+  logger.aim.capture_terminal_logs     bool (false)
+  logger.comet.project_name            string (torch-hydra-template)
+  logger.comet.offline                 bool (false)
+  logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
+  logger.mlflow.tags                   mapping | null (default)
+  ++logger.mlflow.experiment_name      string (default)
+  logger.neptune.project               workspace/project string
+```
+
+</details>
+
+<details>
+<summary>路径、显示与自定义组件</summary>
+
+```text
+  paths.root_dir             project directory (PROJECT_ROOT)
+  paths.data_dir             dataset directory (root_dir/data)
+  paths.log_dir              experiment directory (root_dir/logs)
+  paths.output_dir           runtime output directory; prefer hydra.run.dir
+  paths.work_dir             working directory (Hydra runtime cwd)
+  extras.ignore_warnings     bool (false)
+  extras.enforce_tags        bool (true)
+  extras.print_config        bool (true)
+  data._target_, model._target_, model.net._target_, optimizer._target_,
+  scheduler._target_, loss._target_, metric.meter._target_, callbacks.<name>._target_,
+  logger.<name>._target_     importable Python class or factory; extra keys depend on it
+```
+
+</details>
+
+<details>
+<summary>Hydra 与超参数搜索</summary>
+
+```text
+  hydra.run.dir              output directory (logs/<run_id>)
+  hydra.sweep.dir            sweep directory (logs/sweep_<timestamp>)
+  hydra.sweep.subdir         trial directory template (job number and run ID)
+  hydra.job_logging.root.level  DEBUG | INFO (default) | WARNING | ERROR | CRITICAL
+  hydra.job_logging.handlers.file.filename  log path (output_dir/<task_name>.log)
+  With hparams_search=mnist_optuna:
+  hydra.sweeper.direction    minimize | maximize (from metric.mode)
+  hydra.sweeper.n_trials     positive integer (20)
+  hydra.sweeper.n_jobs       positive integer (1)
+  hydra.sweeper.storage      storage URL | null (in memory)
+  hydra.sweeper.study_name   string | null (auto)
+  hydra.sweeper._target_     sweeper class (OptunaSweeper)
+  hydra.sweeper.sampler._target_  sampler class (TPESampler)
+  hydra.sweeper.sampler.seed  integer (1234)
+  hydra.sweeper.sampler.n_startup_trials  integer >= 0 (10)
+  hydra.sweeper.params       search expressions: optimizer.lr, data.batch_size,
+                             model.net.lin1_size, model.net.lin2_size, model.net.lin3_size
+```
+
+</details>
+
+<details>
+<summary>命令行选项</summary>
+
+```text
+  -h, --help                 this reference
+  -c, --cfg job|hydra|all    show configuration without running; --resolve expands values
+  -p, --package NAME         select a config subtree with --cfg
+  -r, --run                  single run (default)
+  -m, --multirun             sweep, e.g. -m optimizer.lr=0.001,0.003
+  -cp, --config-path PATH    replace the config search path
+  -cn, --config-name NAME    select a config (train)
+  -cd, --config-dir PATH     add a config directory
+  -i, --info                 all | config | defaults | defaults-tree | plugins | searchpath
+  -sc, --shell-completion    install=bash | uninstall=bash | install=fish | uninstall=fish
+  --experimental-rerun PATH  rerun a saved Hydra job
+  --version                  Hydra version
+  --hydra-help               Hydra flags and plugin-specific groups
+```
+
+</details>
 
 ## 查找和复现实验
 
@@ -87,7 +369,7 @@ python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.d
 替换下面的 `YOUR_RUN_ID`，多折时再追加 `/fold_0` 等折目录。只解压可信快照，使用相同环境与原始数据。重建环境时对照 `requirements.lock` 和 `manifest.json`。复现默认只写 CSV，结果保存到新目录。
 
 ```bash
-run=logs/train/runs/YOUR_RUN_ID
+run=logs/YOUR_RUN_ID
 cat "$run/run.json"
 archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$run/run.json")
 work=$(mktemp -d)
@@ -106,7 +388,7 @@ DDP 请使用原来的 `torchrun` 进程数。数据移动后覆盖 `data.data_d
 ```bash
 python -m pip install -e ".[onnx]"
 python source/export.py --help
-ckpt=logs/train/runs/YOUR_RUN_ID/checkpoints/last.ckpt
+ckpt=logs/YOUR_RUN_ID/checkpoints/last.ckpt
 python source/export.py "$ckpt" model.pt
 python source/export.py "$ckpt" model.pth
 python source/export.py "$ckpt" model.torchscript
@@ -124,7 +406,7 @@ python -m pip install -e ".[swanlab]"
 python source/train.py logger=swanlab logger.swanlab.project=mnist logger.swanlab.name=baseline trainer.max_epochs=1
 ```
 
-每次运行的 `swanlog/` 目录保存超参数和指标，默认位置为 `logs/train/runs/<run_id>/swanlog/`。DDP 只在全局 rank 0 创建一个实验。`debug=fdr` 会禁用日志，检查 SwanLab 请用上面的单轮训练命令。若要同步到云端，请先登录并显式选择在线模式：
+每次运行的 `swanlog/` 目录保存超参数和指标，默认位置为 `logs/<run_id>/swanlog/`。DDP 只在全局 rank 0 创建一个实验。`debug=fdr` 会禁用日志，检查 SwanLab 请用上面的单轮训练命令。若要同步到云端，请先登录并显式选择在线模式：
 
 ```bash
 swanlab login
@@ -187,7 +469,7 @@ torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp_sim debug=f
 # Train on two GPUs and save logs
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp logger=csv hydra.run.dir=logs/ddp
 # Evaluate on two GPUs
-torchrun --standalone --nproc-per-node=2 source/train.py train=false test=true trainer=ddp ckpt_path=logs/ddp/checkpoints/last.ckpt
+torchrun --standalone --nproc-per-node=2 source/train.py train=false trainer=ddp ckpt_path=logs/ddp/checkpoints/last.ckpt
 ```
 
 `trainer=ddp` 和 `trainer=ddp_sim` 默认 `devices: auto`，用 `--nproc-per-node` 控制本机进程数。若环境没有 `torchrun` 命令，使用 `python -m torch.distributed.run` 替代。单进程仍使用 `python source/train.py`。不要同时启动多个 Hydra 入口。
@@ -199,30 +481,35 @@ torchrun --standalone --nproc-per-node=2 source/train.py train=false test=true t
 默认 `data.fold=null`，保留原有划分。指定从 0 开始的折号后，改用[分层 K 折](source/dataset/components/folds.py)，忽略 `train_val_test_split`。五折时，每折从官方训练集取 48,000 张训练、12,000 张验证，官方测试集的 10,000 张不参与分折。所有折保持相同的 `data.fold_seed=42`，训练随机性另由 `seed` 控制。
 
 ```bash
+# All folds on CPU
+python source/train.py fold=all oof=true trainer.accelerator=cpu logger=csv,swanlab
+
 # Single fold on one GPU
-python source/train.py fold=2 trainer=gpu test=false seed=42
+python source/train.py fold=2 trainer=gpu oof=true seed=42
 
 # Selected folds, sequential by default
-python source/train.py fold=0,3 test=false seed=42
+python source/train.py fold=0,3 oof=true seed=42
 
 # One independent fold per visible GPU
-python source/train.py fold=0,3 parallel=true test=false seed=42
+python source/train.py fold=0,3 parallel=true oof=true seed=42
 
 # All folds on two GPUs, with remaining folds queued
-CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true test=false seed=42 logger=csv hydra.run.dir=logs/cv
+CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true oof=true seed=42 logger=csv hydra.run.dir=logs/cv
 
 # Two GPUs working together on each fold (DDP)
-torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp fold=all test=false seed=42
+torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp fold=all oof=true seed=42
 
 # Evaluate one fold
-python source/train.py train=false test=true fold=0 ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
+python source/train.py train=false fold=0 ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
 ```
 
 `fold=0,3` 等价于 `'data.folds=[0,3]'`，不需要引号、方括号或 `-m`。`fold=all` 使用 `data.num_folds`（默认 5）。不指定 `parallel=true` 时各折依次执行，默认设备是 CPU，单卡请加 `trainer=gpu`。
 
+终端进度条原地刷新，每轮结束保留一行摘要。加上 `callbacks.rich_progress_bar.live=false` 可关闭动态进度条，保留摘要。终端轮次从 1 开始，CSV 和权重文件里的轮次仍从 0 开始。
+
 `parallel=true` 自动使用可见的 CUDA GPU，每张卡同时只训练一折，空闲后领取下一折。只有一张卡时依次执行。每折独立使用完整的 `data.batch_size`，模型、优化器、日志和权重各自独立，输出到 `fold_<折号>/`。不要与 `torchrun` 或 `trainer=ddp` 混用；DDP 是多卡共同训练同一折。
 
-旧写法 `data.fold=2` 直接写入运行目录，不能与 `fold` 或 `data.folds` 同时使用。续训时一次只恢复一折，保持划分参数一致。建议 `test=false`，避免每折训练后反复评估测试集。
+旧写法 `data.fold=2` 直接写入运行目录，不能与 `fold` 或 `data.folds` 同时使用。续训时一次只恢复一折，保持划分参数一致。折训练默认开启 `oof=true`，不逐折评估独立测试集。`oof=false` 跳过额外的整折预测和 OOF/CV 文件生成，不影响每轮验证。如需单独评估该折的独立测试集，使用 `train=false fold=0 ckpt_path=...`，折号须与权重一致。不分折的普通训练仍默认评估测试集。
 
 [OOF](source/utils/oof.py) 在主进程上使用选中的最佳权重重新预测该折完整验证集，没有保存最佳权重时用最后的模型，`fast_dev_run` 跳过。合并的 `oof.csv` 包含原始训练样本编号、折号、标签、预测类别和各类概率。`cv_results.csv` 记录各折准确率和权重路径，`cv_summary.json` 记录折均值、总体标准差、按样本计算的整体准确率和覆盖情况。只跑部分折会标记 `complete: false`。重复实验请换输出目录。
 
@@ -246,7 +533,7 @@ python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_0/checkpoints/la
 python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt method=umap
 ```
 
-默认输出到 `logs/analyze/runs/`：`samples.csv` 保存筛选后的样本和可用的各折快照 ID，`summary.json` 保存数量、完整输入集的准确率与混淆矩阵（行是真实类别，列是预测类别）。没有匹配样本时不会启动界面。分析不会修改原始标签。
+默认输出到 `logs/analyze_<timestamp>/`：`samples.csv` 保存筛选后的样本和可用的各折快照 ID，`summary.json` 保存数量、完整输入集的准确率与混淆矩阵（行是真实类别，列是预测类别）。没有匹配样本时不会启动界面。分析不会修改原始标签。
 
 - `oof` 支持交叉验证根目录或单折目录中的 `oof.csv`。`errors` 按错误预测置信度排序，`mistakes` 按 `1 - P(target)` 排查疑似错标，`hardness` 按预测熵筛选困难样本。排序只供人工复核，不代表标签一定错误。
 - `compare` 仅展示模型预测不一致的样本，要求样本 ID、标签、折号、类别数和已有的数据指纹一致。界面中的 `pred_1`、`pred_2` 等按命令输入顺序排列。
@@ -277,7 +564,7 @@ sample_id,filepath,target,fold,group_id
 
 ```bash
 python source/train.py optimizer=adamw optimizer.lr=0.0003 scheduler=cosine metric=loss loss.label_smoothing=0.1
-python source/train.py fold=0,3 test=false metric=loss logger=csv seed=42
+python source/train.py fold=0,3 oof=true metric=loss logger=csv seed=42
 ```
 
 OOF 在主进程加载最佳权重后直接调用 `valid_one_epoch(..., return_predictions=True, sync_dist=False)`，返回指标、预测和标签。它使用完整、未分片的验证折，不受调试批次数限制；`fast_dev_run` 不生成 OOF。普通验证和测试只返回指标。自定义指标实现 `update(loss, logits, targets)` 和 `compute(sync_dist=True)`；`sync_dist=False` 时不得执行跨进程同步。`cv/mean` 是各折主指标的平均值，不代表合并样本后重新计算的 AUC 等非线性指标。
@@ -305,13 +592,13 @@ python source/inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,log
 
 ## 保存、续训与测试
 
-`train=false test=true` 只加载已有权重计算测试指标，不创建优化器；必须提供 `ckpt_path`。需要导出预测概率时使用 `inference.py`。
+`train=false` 只加载已有权重计算测试指标，不创建优化器；必须提供 `ckpt_path`。需要导出预测概率时使用 `inference.py`。
 
-默认输出在 `logs/train/runs/<run_id>/`。检查点位于 `checkpoints/`，其中 `last.ckpt` 是最后一轮，`epoch_*.ckpt` 按 `val/acc` 保留最佳轮次。训练后自动以最佳权重测试。无检查点回调时使用当前权重。
+默认输出在 `logs/<run_id>/`。检查点位于 `checkpoints/`，其中 `last.ckpt` 是最后一轮，`epoch_*.ckpt` 按 `val/acc` 保留最佳轮次。训练后自动以最佳权重测试。无检查点回调时使用当前权重。
 
 ```bash
 python source/train.py trainer.max_epochs=1 hydra.run.dir=logs/example
-python source/train.py train=false test=true ckpt_path=logs/example/checkpoints/last.ckpt
+python source/train.py train=false ckpt_path=logs/example/checkpoints/last.ckpt
 python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt trainer.max_epochs=3
 ```
 
@@ -323,7 +610,7 @@ python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt trainer.max_
 
 | 原项目使用的功能 | 本地实现 |
 | --- | --- |
-| `train` / `train=false test=true`、设备迁移、自动优化、精度、梯度裁剪 | [engine.py](source/engine/engine.py) 的 `train_one_epoch`、`valid_one_epoch` 与 [train.py](source/train.py) |
+| `train` / `train=false`、设备迁移、自动优化、精度、梯度裁剪 | [engine.py](source/engine/engine.py) 的 `train_one_epoch`、`valid_one_epoch` 与 [train.py](source/train.py) |
 | `LightningModule`、训练/验证/测试步骤、优化器 | [model.py](source/models/model.py) 的 `MNISTModule(nn.Module)`；前向传播返回 logits，单轮函数计算损失和准确率 |
 | `LightningDataModule`、`save_hyperparameters` | [mnist_datamodule.py](source/dataset/mnist_datamodule.py) 的普通 Python 类和显式参数，保留 `prepare_data/setup/teardown` 与三个加载器 |
 | `self.log`、`MeanMetric`、`Accuracy`、`MaxMetric` | `ClassificationMetrics` 用样本数加权，跨进程先汇总再相除，提供 `metrics` 和 `val/acc_best` |
@@ -357,7 +644,7 @@ ruff format --check .
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.5.0},
+  version = {0.6.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

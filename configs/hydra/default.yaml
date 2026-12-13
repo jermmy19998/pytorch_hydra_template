@@ -7,9 +7,9 @@ defaults:
 
 # output directory, generated dynamically on each run
 run:
-  dir: ${paths.log_dir}/${task_name}/runs/${oc.select:run_id,${now:%Y%m%d_%H%M%S_%f}}
+  dir: ${paths.log_dir}/${oc.select:run_id,${task_name}_${now:%Y%m%d_%H%M%S_%f}}
 sweep:
-  dir: ${paths.log_dir}/${task_name}/multiruns/${now:%Y-%m-%d}_${now:%H-%M-%S}
+  dir: ${paths.log_dir}/sweep_${now:%Y%m%d_%H%M%S_%f}
   subdir: ${hydra.job.num}_${oc.select:run_id,${now:%Y%m%d_%H%M%S_%f}}
 
 job_logging:

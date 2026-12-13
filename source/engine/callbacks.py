@@ -3,13 +3,18 @@
 import json
 import logging
 import math
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
 from rich.console import Console
-from rich.progress import track
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeRemainingColumn
 from rich.table import Table
+from rich.text import Text
+
+from source.utils.rich_utils import print_report
 
 log = logging.getLogger(__name__)
 
@@ -141,7 +146,13 @@ class ModelCheckpoint:
         tmp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         tmp.replace(report)
         if target and target == best:
-            log.info("Best checkpoint: %s (%s=%s)", best, self.monitor, summary["best_score"])
+            log.info(
+                "Best checkpoint: %s (%s=%s)",
+                best,
+                self.monitor,
+                summary["best_score"],
+                extra={"epoch_detail": True},
+            )
 
 
 @dataclass
@@ -156,9 +167,112 @@ class RichModelSummary:
                     name, type(module).__name__, f"{sum(p.numel() for p in module.parameters()):,}"
                 )
         table.add_row("Total", "", f"{sum(p.numel() for p in model.parameters()):,}")
-        Console().print(table)
+        print_report(table)
 
 
+@dataclass
 class RichProgressBar:
+    live: bool = True
+
+    @contextmanager
+    def display(self, fold, parallel=False):
+        """Replace raw metric logs with a shared epoch summary."""
+        self.console = Console(highlight=False, markup=False)
+        self.prefix = Text(f"Fold {fold} | " if fold is not None else "", style="bold bright_cyan")
+        self.animate = self.live and self.console.is_terminal and not parallel
+        self.active = False
+
+        def compact(record):
+            return not getattr(record, "epoch_detail", False)
+
+        handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if isinstance(h, logging.StreamHandler)
+            and (h.name == "file" or h.stream in (sys.stdout, sys.stderr))
+        ]
+        for handler in handlers:
+            handler.addFilter(compact)
+        try:
+            yield
+        finally:
+            for handler in handlers:
+                handler.removeFilter(compact)
+
+    def begin_epoch(self, epoch, total, lr):
+        self.epoch_label = Text(f"Epoch {epoch + 1:02d}/{total:02d}", style="bold bright_blue")
+        self.lr = lr
+        self.results = {}
+
     def wrap(self, batches, total, label):
-        return track(batches, total=total, description=label, disable=not Console().is_terminal)
+        # Mid-epoch validation must not start a second live display.
+        if not self.animate or self.active:
+            yield from batches
+            return
+        icon, stage = {"train": ("🚀", "Train"), "val": ("🔍", "Valid"), "test": ("🧪", "Test")}[
+            label
+        ]
+        title = Text.assemble(f"{icon} ", self.prefix, (stage, "bold"))
+        if label != "test":
+            title.append(" ").append(self.epoch_label)
+        self.active = True
+        try:
+            with Progress(
+                TextColumn("{task.description}", markup=True),
+                BarColumn(complete_style="bright_blue", finished_style="bright_green"),
+                MofNCompleteColumn(),
+                TextColumn("{task.percentage:3.0f}%", style="bold bright_green"),
+                "ETA",
+                TimeRemainingColumn(),
+                console=self.console,
+                transient=True,
+                refresh_per_second=4,
+            ) as progress:
+                yield from progress.track(batches, total=total, description=title.markup)
+        finally:
+            self.active = False
+
+    def record(self, stage, scores):
+        values = Text()
+        for key, value in scores.items():
+            if key.endswith("_best"):
+                continue
+            name = key.lower().split("/")[-1]
+            style = None
+            if "loss" in name:
+                style = "bold bright_red"
+            elif name in {"acc", "accuracy"} or name.endswith(("_acc", "_accuracy")):
+                style = "bold bright_green"
+            if values:
+                values.append(" ")
+            values.append(f"{key}={value:.4f}", style=style)
+        if stage in ("train", "val"):
+            label = "Train" if stage == "train" else "Valid"
+            self.results[stage] = Text.assemble((label, "bold"), " ", values)
+        else:
+            print_report(
+                Text.assemble("📊 ", self.prefix, (stage.upper(), "bold"), " | ", values),
+                console=self.console,
+                soft_wrap=True,
+            )
+
+    def end_epoch(self, seconds, best):
+        parts = [Text.assemble(self.prefix, self.epoch_label), self.results["train"]]
+        if "val" in self.results:
+            parts.append(self.results["val"])
+        parts.extend([Text(f"lr={self.lr:g}", style="bright_cyan"), Text(f"{seconds:.1f}s")])
+        if best:
+            parts.append(Text("🏆 Best", style="bold bright_yellow"))
+        line = Text(" | ").join(parts)
+        if not best:
+            line.append(" |")
+        print_report(line, console=self.console, soft_wrap=True)
+
+    def show_checkpoint(self, path):
+        print_report(
+            Text.assemble(
+                "💾 ", self.prefix, ("Best checkpoint: ", "bold bright_yellow"), str(path)
+            ),
+            console=self.console,
+            soft_wrap=True,
+        )
