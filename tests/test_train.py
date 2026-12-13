@@ -1,11 +1,14 @@
+import csv
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, open_dict
 
-from src.train import train
+from source.train import train
 from tests.helpers.run_if import RunIf
 
 
@@ -63,18 +66,47 @@ def test_train_epoch_double_val_loop(cfg_train: DictConfig) -> None:
 
 
 @pytest.mark.slow
-def test_train_ddp_sim(cfg_train: DictConfig) -> None:
-    """Simulate DDP (Distributed Data Parallel) on 2 CPU processes.
-
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
-    HydraConfig().set_config(cfg_train)
-    with open_dict(cfg_train):
-        cfg_train.trainer.max_epochs = 2
-        cfg_train.trainer.accelerator = "cpu"
-        cfg_train.trainer.devices = 2
-        cfg_train.trainer.strategy = "ddp_spawn"
-    train(cfg_train)
+def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
+    """Train and test a checkpoint under torchrun using tiny offline MNIST-format files."""
+    launcher = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nproc-per-node=2",
+    ]
+    args = [
+        "trainer=ddp_sim",
+        "logger=csv",
+        "data.batch_size=16",
+        "data.train_val_test_split=[32,15,17]",
+        f"paths.data_dir={tiny_mnist}",
+    ]
+    results = []
+    for stage in ("train", "test"):
+        folder = tmp_path / stage
+        extra = (
+            ["trainer.max_epochs=2", "seed=0"]
+            if stage == "train"
+            else [
+                "train=false",
+                "test=true",
+                f"ckpt_path={tmp_path.as_posix()}/train/checkpoints/last.ckpt",
+            ]
+        )
+        if stage == "train":
+            extra.append("callbacks.model_checkpoint.save_top_k=0")
+        subprocess.run(
+            [*launcher, "source/train.py", *args, *extra, f"hydra.run.dir={folder.as_posix()}"],
+            check=True,
+            timeout=120,
+        )
+        with (folder / "csv/metrics.csv").open() as file:
+            rows = list(csv.DictReader(file))
+        assert len(rows) == (5 if stage == "train" else 1)
+        results.append(rows[-1]["test/acc"])
+    assert results[0] and results[0] == results[1]
+    assert (tmp_path / "train/checkpoints/last.ckpt").is_file()
 
 
 @pytest.mark.slow
@@ -106,3 +138,26 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
 
     assert metric_dict_1["train/acc"] < metric_dict_2["train/acc"]
     assert metric_dict_1["val/acc"] < metric_dict_2["val/acc"]
+
+
+@pytest.mark.slow
+def test_checkpoint_only(tmp_path, cfg_train):
+    """Testing saved weights should reproduce the score without another optimizer step."""
+    HydraConfig().set_config(cfg_train)
+    cfg_train.test = True
+    trained, _ = train(cfg_train)
+    cfg_train.train = False
+    cfg_train.ckpt_path = str(tmp_path / "checkpoints" / "last.ckpt")
+    tested, objects = train(cfg_train)
+    assert objects["optimizer"] is None and objects["global_step"] == 0
+    assert set(tested) == {"test/loss", "test/acc"}
+    assert tested["test/acc"] > 0
+    for key, score in tested.items():
+        assert score.item() == pytest.approx(trained[key].item())
+
+
+def test_checkpoint_required_for_test_only(cfg_train):
+    cfg_train.train = False
+    cfg_train.test = True
+    with pytest.raises(ValueError, match="ckpt_path"):
+        train(cfg_train)

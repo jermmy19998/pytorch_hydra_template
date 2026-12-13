@@ -1,5 +1,5 @@
 wandb:
-  _target_: src.engine.loggers.WandbLogger
+  _target_: source.engine.loggers.WandbLogger
   save_dir: "${paths.output_dir}"
   offline: False
   id: null

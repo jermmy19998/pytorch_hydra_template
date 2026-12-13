@@ -1,0 +1,27 @@
+# @package _global_
+defaults:
+  - _self_
+  - model: mnist
+  - trainer: default
+  - paths: default
+  - hydra: default
+
+task_name: inference
+# Select exactly one checkpoint source. cv_dir reads the training run's cv_results.csv.
+cv_dir: null
+folds: null  # null = all folds recorded in cv_results.csv
+ckpt_path: null
+ckpt_paths: null
+input_dir: null  # null = official MNIST test images; otherwise a directory of images
+batch_size: 128
+num_workers: 0
+output_file: ${paths.output_dir}/predictions.csv
+
+hydra:
+  help:
+    header: |
+      MNIST inference | 单模型与多折集成推理
+      python source/Inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
+      python source/Inference.py ckpt_path=model.ckpt input_dir=images
+      python source/Inference.py 'ckpt_paths=[fold0.ckpt,fold1.ckpt]' input_dir=images
+      Omit input_dir to predict the official MNIST test images. | 默认使用官方 MNIST 测试图像

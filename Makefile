@@ -1,4 +1,8 @@
 
+PYTHON ?= python
+
+.PHONY: help clean clean-logs format sync test test-full train
+
 help:  ## Show help
 	@grep -E '^[.a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
@@ -21,10 +25,10 @@ sync: ## Merge changes from main branch to your current branch
 	git pull origin main
 
 test: ## Run not slow tests
-	pytest -k "not slow"
+	$(PYTHON) -m pytest -k "not slow"
 
 test-full: ## Run all tests
-	pytest
+	$(PYTHON) -m pytest
 
 train: ## Train the model
-	python src/train.py
+	$(PYTHON) -m source.train

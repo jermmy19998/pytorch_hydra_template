@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from src.data.mnist_datamodule import MNISTDataModule
+from source.dataset.mnist_datamodule import MNISTDataModule
 
 
 @pytest.mark.parametrize("batch_size", [32, 128])
@@ -36,3 +36,33 @@ def test_mnist_datamodule(batch_size: int) -> None:
     assert len(y) == batch_size
     assert x.dtype == torch.float32
     assert y.dtype == torch.int64
+
+
+def test_stratified_folds(tiny_mnist):
+    seen = set()
+    counts = []
+    for fold in range(5):
+        dm = MNISTDataModule(data_dir=tiny_mnist, fold=fold)
+        dm.setup()
+        train, val = set(dm.data_train.indices), set(dm.data_val.indices)
+        assert not train & val and not seen & val
+        assert train | val == set(range(32))
+        assert len(val) in (6, 7)
+        seen.update(val)
+        counts.append(torch.bincount(dm.data_val.dataset.targets[list(val)], minlength=10))
+        assert not dm.data_test.train and dm.data_train.dataset.train
+        worker = MNISTDataModule(data_dir=tiny_mnist, fold=fold)
+        worker.setup(rank=1, world_size=2)
+        assert worker.data_val.indices == dm.data_val.indices
+        worker.load_state_dict(dm.state_dict())
+        with pytest.raises(ValueError, match="fold"):
+            worker.load_state_dict({**dm.state_dict(), "fold": fold + 1})
+    assert seen == set(range(32))
+    totals = torch.stack(counts)
+    assert (totals.amax(0) - totals.amin(0) <= 1).all()
+
+
+@pytest.mark.parametrize("fold, k", [(-1, 5), (5, 5), (0, 1), (0, 33)])
+def test_invalid_fold(tiny_mnist, fold, k):
+    with pytest.raises(ValueError, match="fold"):
+        MNISTDataModule(data_dir=tiny_mnist, fold=fold, num_folds=k).setup()

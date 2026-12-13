@@ -72,11 +72,10 @@ class ModelCheckpoint:
 
     owned: set = field(default_factory=set, init=False)
 
-    def save(self, trainer):
-        folder = Path(self.dirpath or Path(trainer.default_root_dir) / "checkpoints").resolve()
+    def save(self, *, epoch, step, metrics, make_state, default_root_dir="."):
+        folder = Path(self.dirpath or Path(default_root_dir) / "checkpoints").resolve()
         folder.mkdir(parents=True, exist_ok=True)
-        epoch = trainer.current_epoch
-        values = {k: float(v) for k, v in trainer.callback_metrics.items()}
+        values = {k: float(v) for k, v in metrics.items()}
         score = direction(self.mode) * values[self.monitor] if self.monitor else epoch
         target = None
         removed = None
@@ -87,9 +86,7 @@ class ModelCheckpoint:
                     template = template.replace("{" + key + ":", key + "={" + key + ":").replace(
                         "{" + key + "}", key + "={" + key + "}"
                     )
-            path = folder / (
-                template.format(epoch=epoch, step=trainer.global_step, **values) + ".ckpt"
-            )
+            path = folder / (template.format(epoch=epoch, step=step, **values) + ".ckpt")
             if (
                 self.save_top_k < 0
                 or len(self.scores) < self.save_top_k
@@ -102,7 +99,9 @@ class ModelCheckpoint:
                     del self.scores[removed]
                 self.best_model_path = max(self.scores, key=self.scores.get)
         if target or self.save_last:
-            state = trainer.state_dict(self.save_weights_only)
+            state = make_state(self.save_weights_only)
+            if not self.save_weights_only:
+                state["checkpoint"] = (self.scores, self.best_model_path)
             for dest in (target, folder / "last.ckpt" if self.save_last else None):
                 if dest:
                     dest = Path(dest)

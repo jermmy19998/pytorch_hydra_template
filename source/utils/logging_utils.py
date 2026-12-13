@@ -1,35 +1,16 @@
-from typing import Any
-
+import torch
 from omegaconf import OmegaConf
 
-from src.utils import pylogger
-from src.utils.pylogger import rank_zero_only
+from source.utils import pylogger
+from source.utils.pylogger import rank_zero_only
 
 log = pylogger.RankedLogger(__name__, rank_zero_only=True)
 
 
 @rank_zero_only
-def log_hyperparameters(object_dict: dict[str, Any]) -> None:
-    """Controls which config parts are saved by loggers.
-
-    Additionally saves:
-        - Number of model parameters
-
-    :param object_dict: A dictionary containing the following objects:
-        - `"cfg"`: A DictConfig object containing the main config.
-        - `"model"`: The model.
-        - `"trainer"`: The trainer.
-    """
+def log_hyperparameters(cfg, model, loggers):
+    cfg = OmegaConf.to_container(cfg)
     hparams = {}
-
-    cfg = OmegaConf.to_container(object_dict["cfg"])
-    model = object_dict["model"]
-    trainer = object_dict["trainer"]
-
-    if not trainer.logger:
-        log.warning("Logger not found! Skipping hyperparameter logging...")
-        return
-
     hparams["model"] = cfg["model"]
 
     # save number of model parameters
@@ -53,5 +34,13 @@ def log_hyperparameters(object_dict: dict[str, Any]) -> None:
     hparams["seed"] = cfg.get("seed")
 
     # send hparams to all loggers
-    for logger in trainer.loggers:
+    for logger in loggers:
         logger.log_hyperparams(hparams)
+
+
+def record_metrics(stage, scores, *, epoch, step, loggers):
+    values = {f"{stage}/{key}": value for key, value in scores.items()}
+    log.info("epoch=%d step=%d %s", epoch, step, values)
+    for logger in loggers:
+        logger.log_metrics({"epoch": epoch, **values}, step)
+    return {key: torch.tensor(value) for key, value in values.items()}

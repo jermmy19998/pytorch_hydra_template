@@ -1,11 +1,12 @@
 import warnings
 from collections.abc import Callable
 from functools import wraps
+from itertools import islice
 from typing import Any
 
 from omegaconf import DictConfig
 
-from src.utils import pylogger, rich_utils
+from source.utils import pylogger, rich_utils
 
 log = pylogger.RankedLogger(__name__, rank_zero_only=True)
 
@@ -79,3 +80,24 @@ def get_metric_value(metric_dict: dict[str, Any], metric_name: str | None) -> fl
     log.info(f"Retrieved metric value! <{metric_name}={metric_value}>")
 
     return metric_value
+
+
+def batch_count(loader, limit):
+    if isinstance(limit, int) and limit > 0:
+        return min(len(loader), limit)
+    if isinstance(limit, float) and 0 < limit <= 1:
+        return max(1, int(len(loader) * limit))
+    raise ValueError("Expected a positive batch count or fraction in (0,1]")
+
+
+def batch_limit(options, stage):
+    return (
+        int(options.get("fast_dev_run", False))
+        or options.get("overfit_batches")
+        or options.get(f"limit_{stage}_batches", 1.0)
+    )
+
+
+def batches(loader, count, progress, label):
+    items = islice(loader, count)
+    return progress.wrap(items, count, label) if progress else items

@@ -2,17 +2,17 @@
 
 import csv
 from importlib.util import find_spec
-from types import SimpleNamespace
 
 import pytest
 import torch
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import OmegaConf
 
-from src.engine.callbacks import EarlyStopping, ModelCheckpoint
-from src.engine.loggers import CSVLogger, TensorBoardLogger
-from src.engine.trainer import Trainer
-from src.train import train
+from source.engine.callbacks import EarlyStopping, ModelCheckpoint
+from source.engine.loggers import CSVLogger, TensorBoardLogger
+from source.engine.metrics import ClassificationMetrics
+from source.train import train
+from source.utils.logging_utils import record_metrics
 
 
 def test_patience_counts_checks():
@@ -27,11 +27,10 @@ def test_patience_counts_checks():
 
 def test_top_k_last_and_best(tmp_path):
     cb = ModelCheckpoint(dirpath=str(tmp_path), monitor="loss", save_last=True, save_top_k=2)
-    trainer = SimpleNamespace(state_dict=lambda _: {"epoch": trainer.current_epoch})
     for i, loss in enumerate([1.0, 0.2, 0.3, 0.9]):
-        trainer.current_epoch = trainer.global_step = i
-        trainer.callback_metrics = {"loss": loss}
-        cb.save(trainer)
+        cb.save(
+            epoch=i, step=i, metrics={"loss": loss}, make_state=lambda _, epoch=i: {"epoch": epoch}
+        )
     assert len(list(tmp_path.glob("*.ckpt"))) == 3
     assert torch.load(cb.best_model_path, weights_only=True)["epoch"] == 1
     assert torch.load(tmp_path / "last.ckpt", weights_only=True)["epoch"] == 3
@@ -39,13 +38,10 @@ def test_top_k_last_and_best(tmp_path):
 
 def test_weighted_metrics_and_csv(tmp_path):
     logger = CSVLogger(tmp_path)
-    trainer = Trainer(logger=[logger])
-    totals = torch.zeros(3)
+    meter = ClassificationMetrics("cpu")
     for loss, preds in [(1.0, [0, 0, 1]), (3.0, [1])]:
-        trainer._accumulate(
-            totals, torch.tensor(loss), torch.tensor(preds), torch.zeros(len(preds))
-        )
-    trainer._record("val", totals)
+        meter.update(torch.tensor(loss), torch.tensor(preds), torch.zeros(len(preds)))
+    record_metrics("val", meter.compute(), epoch=0, step=1, loggers=[logger])
     logger.close()
     with (tmp_path / "csv" / "metrics.csv").open() as f:
         row = next(csv.DictReader(f))
@@ -63,7 +59,10 @@ def test_tensorboard(tmp_path):
 
 
 @pytest.mark.slow
-def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path):
+def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path, tiny_mnist):
+    cfg_train.data.data_dir = str(tiny_mnist)
+    cfg_train.data.train_val_test_split = [32, 15, 17]
+    cfg_train.data.batch_size = 16
     HydraConfig().set_config(cfg_train)
     cfg_train.test = False
     cfg_train.trainer.max_epochs = 2
@@ -73,13 +72,79 @@ def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path):
     cfg_train.paths.output_dir = str(tmp_path / "resume")
     cfg_train.trainer.max_epochs = 1
     cfg_train.logger = OmegaConf.create(
-        {"csv": {"_target_": "src.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}}
+        {"csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}}
     )
     train(cfg_train)
     cfg_train.ckpt_path = str(tmp_path / "resume" / "checkpoints" / "last.ckpt")
     cfg_train.trainer.max_epochs = 2
     _, resumed = train(cfg_train)
-    assert resumed["trainer"].global_step == full["trainer"].global_step == 4
-    assert resumed["trainer"].scheduler.state_dict() == full["trainer"].scheduler.state_dict()
+    assert resumed["global_step"] == full["global_step"] == 4
+    assert resumed["scheduler"].state_dict() == full["scheduler"].state_dict()
     for k, v in full["model"].state_dict().items():
         torch.testing.assert_close(v, resumed["model"].state_dict()[k], rtol=0, atol=0)
+
+
+def test_epoch_functions_with_plain_pytorch():
+    from source.engine import train_one_epoch, valid_one_epoch
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    torch.nn.init.zeros_(model.weight)
+    criterion = torch.nn.CrossEntropyLoss()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    loader = [(torch.eye(2), torch.tensor([0, 1]))]
+    before = valid_one_epoch(model, loader, criterion, "cpu")
+    train_scores = train_one_epoch(model, loader, criterion, optimizer, "cpu")
+    assert model.training and train_scores == before
+    weights = model.weight.detach().clone()
+    after = valid_one_epoch(model, loader, criterion, "cpu")
+    assert not model.training and after["loss"] < before["loss"]
+    assert after["acc"] == 1.0
+    torch.testing.assert_close(weights, model.weight)
+
+
+@pytest.mark.skipif(find_spec("swanlab") is None, reason="optional SwanLab SDK")
+def test_swanlab_offline(tmp_path):
+    from source.engine.loggers import SwanLabLogger
+
+    logger = SwanLabLogger("test", str(tmp_path))
+    try:
+        logger.log_hyperparams({"seed": 42})
+        logger.log_metrics({"epoch": 0, "train/loss": 1.0}, 1)
+        logger.log_metrics({"epoch": 0, "val/acc": 0.75}, 1)
+    finally:
+        logger.close()
+    assert len(list(tmp_path.glob("run-*/files/config.yaml"))) == 1
+    assert list(tmp_path.glob("run-*/*.swanlab"))
+
+
+@pytest.mark.parametrize("stop_mid_epoch", [True, False])
+def test_validation_schedule(cfg_train, tiny_mnist, monkeypatch, stop_mid_epoch):
+    """One validation path handles mid-epoch checks, epoch ends and the final test."""
+    from omegaconf import open_dict
+
+    from source import engine
+
+    HydraConfig().set_config(cfg_train)
+    cfg_train.data.data_dir = str(tiny_mnist)
+    cfg_train.data.train_val_test_split = [32, 15, 17]
+    cfg_train.data.batch_size = 8
+    cfg_train.trainer.limit_train_batches = 4
+    cfg_train.trainer.limit_val_batches = 1
+    cfg_train.trainer.limit_test_batches = 2
+    with open_dict(cfg_train):
+        cfg_train.trainer.val_check_interval = 0.5
+        cfg_train.callbacks.early_stopping.stopping_threshold = -1.0
+        cfg_train.callbacks.early_stopping.check_on_train_epoch_end = not stop_mid_epoch
+    calls = []
+    original = engine.valid_one_epoch
+
+    def count_batches(model, loader, *args, **kwargs):
+        items = list(loader)
+        calls.append(len(items))
+        return original(model, items, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "valid_one_epoch", count_batches)
+    metrics, objects = train(cfg_train)
+    assert calls == ([1, 2] if stop_mid_epoch else [1, 1, 2])
+    assert objects["global_step"] == (2 if stop_mid_epoch else 4)
+    assert {"val/acc_best", "train/loss", "test/acc"} <= metrics.keys()

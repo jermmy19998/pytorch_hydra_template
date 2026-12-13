@@ -1,5 +1,5 @@
 aim:
-  _target_: src.engine.loggers.AimLogger
+  _target_: source.engine.loggers.AimLogger
   repo: ${paths.root_dir}
   experiment: null
   system_tracking_interval: 10

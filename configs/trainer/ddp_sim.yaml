@@ -1,7 +1,7 @@
 defaults:
   - default
 
-# simulate DDP on CPU, useful for debugging
+strategy: ddp
 accelerator: cpu
-devices: 2
-strategy: ddp_spawn
+devices: auto  # torchrun --nproc-per-node determines LOCAL_WORLD_SIZE
+sync_batchnorm: false

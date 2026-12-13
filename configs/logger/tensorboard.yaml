@@ -1,4 +1,4 @@
 tensorboard:
-  _target_: src.engine.loggers.TensorBoardLogger
+  _target_: source.engine.loggers.TensorBoardLogger
   save_dir: "${paths.output_dir}/tensorboard/"
   prefix: ""

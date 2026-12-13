@@ -1,5 +1,3 @@
-_target_: src.engine.trainer.Trainer
-
 default_root_dir: ${paths.output_dir}
 
 min_epochs: 1 # prevents early stopping

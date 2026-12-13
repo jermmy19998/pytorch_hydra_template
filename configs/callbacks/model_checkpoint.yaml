@@ -1,6 +1,6 @@
 
 model_checkpoint:
-  _target_: src.engine.callbacks.ModelCheckpoint
+  _target_: source.engine.callbacks.ModelCheckpoint
   dirpath: null # directory to save the model file
   filename: null # checkpoint filename
   monitor: null # name of the logged metric which determines when model is improving

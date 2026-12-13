@@ -21,6 +21,7 @@ class CSVLogger:
                 "val/loss",
                 "val/acc",
                 "val/acc_best",
+                "oof/acc",
                 "test/loss",
                 "test/acc",
             )
@@ -153,3 +154,35 @@ class NeptuneLogger:
 
     def close(self):
         self.run.stop()
+
+
+class SwanLabLogger:
+    """One run per Hydra job. Start only after hyperparameters are available."""
+
+    def __init__(self, project, log_dir, mode="offline", **options):
+        try:
+            import swanlab
+        except ImportError as exc:
+            raise ImportError(
+                'Install SwanLab with: python -m pip install -e ".[swanlab]"'
+            ) from exc
+        self.sdk = swanlab
+        self.options = dict(options, project=project, log_dir=log_dir, mode=mode)
+        self.run = None
+        self.last_epoch_step = None
+
+    def log_hyperparams(self, params):
+        self.run = self.sdk.init(config=params, **self.options)
+
+    def log_metrics(self, metrics, step):
+        # Train, validation and test can share a global step; log epoch only once.
+        values = dict(metrics)
+        if self.last_epoch_step == step:
+            values.pop("epoch", None)
+        self.run.log(values, step=step)
+        self.last_epoch_step = step
+
+    def close(self):
+        if self.run is not None:
+            self.run.finish()
+            self.run = None

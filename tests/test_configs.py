@@ -2,6 +2,8 @@ import hydra
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig
 
+from source.utils.builders import build_data
+
 
 def test_train_config(cfg_train: DictConfig) -> None:
     """Tests the training configuration provided by the `cfg_train` pytest fixture.
@@ -15,23 +17,38 @@ def test_train_config(cfg_train: DictConfig) -> None:
 
     HydraConfig().set_config(cfg_train)
 
-    hydra.utils.instantiate(cfg_train.data)
+    build_data(cfg_train.data)
     hydra.utils.instantiate(cfg_train.model)
-    hydra.utils.instantiate(cfg_train.trainer)
+    assert "_target_" not in cfg_train.trainer
+    assert cfg_train.trainer.devices == 1
 
 
-def test_eval_config(cfg_eval: DictConfig) -> None:
-    """Tests the evaluation configuration provided by the `cfg_eval` pytest fixture.
+def test_package_targets():
+    """Resolve every local Hydra target, including optional SDK adapters, without starting them."""
+    from importlib import import_module, resources
 
-    :param cfg_train: A DictConfig containing a valid evaluation configuration.
-    """
-    assert cfg_eval
-    assert cfg_eval.data
-    assert cfg_eval.model
-    assert cfg_eval.trainer
+    import yaml
 
-    HydraConfig().set_config(cfg_eval)
+    def targets(node):
+        if isinstance(node, dict):
+            if "_target_" in node:
+                yield node["_target_"]
+            for value in node.values():
+                yield from targets(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from targets(value)
 
-    hydra.utils.instantiate(cfg_eval.data)
-    hydra.utils.instantiate(cfg_eval.model)
-    hydra.utils.instantiate(cfg_eval.trainer)
+    configs = resources.files("configs")
+    for entry in ("train.yaml", "inference.yaml"):
+        assert configs.joinpath(entry).is_file()
+    for group in ("callbacks", "data", "model", "logger"):
+        files = [f for f in configs.joinpath(group).iterdir() if f.name.endswith(".yaml")]
+        assert files, group
+        for file in files:
+            for target in targets(yaml.safe_load(file.read_text(encoding="utf-8"))):
+                if target.startswith("torch."):
+                    continue
+                module, _, name = target.rpartition(".")
+                assert module.startswith("source."), (file, target)
+                assert callable(getattr(import_module(module), name)), (file, target)
