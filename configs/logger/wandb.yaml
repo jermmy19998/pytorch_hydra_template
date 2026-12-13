@@ -1,9 +1,0 @@
-wandb:
-  _target_: source.engine.loggers.WandbLogger
-  save_dir: "${paths.output_dir}"
-  offline: False
-  id: null
-  project: "torch-hydra-template"
-  group: ""
-  tags: []
-  job_type: ""

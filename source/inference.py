@@ -1,4 +1,4 @@
-"""Single-checkpoint and probability-averaged inference for MNIST classifiers."""
+"""Single-checkpoint and ensemble inference for all supported tasks."""
 
 import csv
 import json
@@ -20,13 +20,15 @@ else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
 from source import engine
+from source.config import CONFIG_DIR
 from source.dataset.components.images import CSVImages
 from source.dataset.components.manifest import check_groups, digest, fold_id, read_rows
+from source.dataset.components.spatial import SpatialImages
 from source.dataset.components.transforms import mnist_transforms
 from source.engine.aggregation import aggregate
 from source.engine.checkpoint import load_weights
-from source.utils.builders import build_device
-from source.utils.oof import write_predictions, write_volumes
+from source.oof import write_predictions, write_spatial, write_volumes
+from source.utils.factory import build_device
 from source.utils.precision import amp_dtype_for
 
 log = logging.getLogger(__name__)
@@ -35,7 +37,7 @@ log = logging.getLogger(__name__)
 class InferenceImages(Dataset):
     """No class directories or labels required. Relative paths are stable IDs."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, transforms=None):
         self.root = Path(directory)
         extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
         self.files = sorted(
@@ -44,7 +46,7 @@ class InferenceImages(Dataset):
         if not self.files:
             raise ValueError(f"No supported images under {self.root}")
         self.ids = [p.relative_to(self.root).as_posix() for p in self.files]
-        self.transform = mnist_transforms()
+        self.transform = mnist_transforms(transforms)
 
     def __len__(self):
         return len(self.files)
@@ -62,11 +64,30 @@ def ensemble(model, loader, paths, device, amp_dtype=None, task="classification"
     for path in paths:
         load_weights(model, path)
         probs = engine.predict_one_epoch(model, loader, device, amp_dtype=amp_dtype, task=task)
-        if total is None:
+        if task == "detection":
+            total = (
+                probs
+                if total is None
+                else [merge_boxes(a, b) for a, b in zip(total, probs, strict=True)]
+            )
+        elif total is None:
             total = probs
         else:
             total.add_(probs)
+    if task == "detection":
+        return [suppress_boxes(pred) for pred in total] if len(paths) > 1 else total
     return total.div_(len(paths))
+
+
+def merge_boxes(a, b):
+    return {k: torch.cat([a[k], b[k]]) for k in ("boxes", "scores", "labels")}
+
+
+def suppress_boxes(pred):
+    from torchvision.ops import batched_nms
+
+    keep = batched_nms(pred["boxes"].float(), pred["scores"].float(), pred["labels"], 0.5)[:100]
+    return {k: v[keep] for k, v in pred.items()}
 
 
 def checkpoint_paths(cfg):
@@ -136,10 +157,17 @@ def inference(cfg: DictConfig):
     settings = {}
     if cfg.get("cv_dir") and (Path(cfg.cv_dir) / "evaluation.json").is_file():
         settings = json.loads((Path(cfg.cv_dir) / "evaluation.json").read_text())
+    task = cfg.get("task", "classification")
+    spatial = task in ("segmentation", "detection")
+    if settings.get("task", task) != task:
+        raise ValueError("Use the same task as the selected run")
+    if spatial and not cfg.get("input_csv"):
+        raise ValueError("Spatial tasks require input_csv with one filepath per image")
+    transforms = settings.get("transforms", cfg.get("transforms"))
     method = cfg.get("aggregation", "auto")
     if method == "auto":
         method = settings.get("aggregation", "none")
-    if method != "none" and cfg.get("task") == "regression":
+    if method != "none" and task != "classification":
         raise ValueError("Volume probability pooling requires classification")
     if settings.get("input_type", "2d") != "2d" and not cfg.get("input_csv"):
         raise ValueError("Provide input_csv to preserve the training input type")
@@ -153,23 +181,33 @@ def inference(cfg: DictConfig):
         )
         if all("fold" in row for row in rows.values()):
             check_groups(rows)
-        dataset = CSVImages(
-            rows,
-            settings.get("input_type", cfg.data.input_type),
-            settings.get("image_size", cfg.data.image_size),
-            predict=True,
-        )
+        if spatial:
+            cfg.data.image_size = settings.get("image_size", cfg.data.image_size)
+            cfg.data.transforms = transforms
+            dataset = SpatialImages(rows, cfg.data, predict=True)
+        else:
+            dataset = CSVImages(
+                rows,
+                settings.get("input_type", cfg.data.input_type),
+                settings.get("image_size", cfg.data.image_size),
+                predict=True,
+                transforms=transforms,
+            )
         ids = list(rows)
     elif cfg.input_dir is not None:
-        dataset = InferenceImages(cfg.input_dir)
+        dataset = InferenceImages(cfg.input_dir, transforms)
         ids = dataset.ids
     else:
         dataset = MNIST(
-            cfg.paths.data_dir, train=False, transform=mnist_transforms(), download=True
+            cfg.paths.data_dir, train=False, transform=mnist_transforms(transforms), download=True
         )
         ids = range(len(dataset))
     loader = DataLoader(
-        dataset, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers
+        dataset,
+        batch_size=cfg.batch_size,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        collate_fn=list if task == "detection" else None,
     )
     device = build_device(cfg.trainer)
     model = hydra.utils.instantiate(cfg.model).to(device)
@@ -183,14 +221,17 @@ def inference(cfg: DictConfig):
         output = Path(cfg.output_file)
         output.parent.mkdir(parents=True, exist_ok=True)
         write_volumes(output.with_name(output.stem + "_volume.csv"), volumes)
-    write_predictions(cfg.output_file, ids, probabilities)
+    if spatial:
+        write_spatial(cfg.output_file, rows.values(), probabilities, task)
+    else:
+        write_predictions(cfg.output_file, ids, probabilities)
     log.info(
         "Wrote %d predictions from %d checkpoint(s) to %s", len(ids), len(paths), cfg.output_file
     )
     return probabilities
 
 
-@hydra.main(version_base="1.3", config_path="../configs", config_name="inference.yaml")
+@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="inference.yaml")
 def main(cfg: DictConfig):
     inference(cfg)
 

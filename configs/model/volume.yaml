@@ -1,4 +1,0 @@
-_target_: source.models.model.MNISTModule
-net:
-  _target_: source.models.model.VolumeClassifier
-  output_size: 2

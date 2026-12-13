@@ -8,7 +8,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from source.analysis.volumes import normalize, page, review_index
-from source.dataset.components.images import read_array, stacks
+from source.dataset.components.images import plane, read_array, stacks
 
 
 def mask_metrics(truth, pred, spacing, tolerance):
@@ -82,7 +82,12 @@ def read_case(rows, spacing):
             spacing = list(reversed(images[0].header.get_zooms()))
     arrays = []
     for key in keys:
-        values = [read_array(r[key]) for r in rows]
+        values = [
+            plane(r)
+            if key == "filepath" and not r[key].lower().endswith((".npy", ".nii", ".nii.gz"))
+            else read_array(r[key])
+            for r in rows
+        ]
         arrays.append(np.stack(values) if len(rows) > 1 else values[0])
     if len({a.shape for a in arrays}) != 1:
         raise ValueError("Image, target and predicted mask grids must match")

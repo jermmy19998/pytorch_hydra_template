@@ -1,4 +1,0 @@
-comet:
-  _target_: source.engine.loggers.CometLogger
-  project_name: "torch-hydra-template"
-  offline: False

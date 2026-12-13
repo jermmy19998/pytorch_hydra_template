@@ -10,7 +10,6 @@ from pathlib import Path
 from PIL import Image
 from torchvision.datasets import MNIST
 
-from source.dataset.components.folds import stratified_indices
 from source.dataset.components.manifest import fold_id, identifier, read_rows
 
 
@@ -96,12 +95,7 @@ def mnist_records(cfg, ids, table=None):
             folds[idx] = row["fold"]
         ids = list(table) if ids is None else ids
     elif cfg.mode == "leakage":
-        for fold in range(cfg.data.num_folds):
-            _, held_out = stratified_indices(
-                pool.targets, fold, cfg.data.num_folds, cfg.data.fold_seed
-            )
-            for idx in held_out:
-                folds[idx] = fold
+        raise ValueError("Leakage checks require a fold CSV, not inferred assignments")
     digest = hashlib.sha256(pool.data.numpy()).hexdigest()
     cache = Path(cfg.cache_dir).resolve() / digest
     cache.mkdir(parents=True, exist_ok=True)

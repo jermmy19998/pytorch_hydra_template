@@ -1,0 +1,844 @@
+# Shared presets registered with Hydra ConfigStore. Edit train.yaml for daily experiments.
+inference:
+  defaults:
+  - _self_
+  - data: mnist
+  - model: mnist
+  - loss: cross_entropy
+  - metric: accuracy
+  - task: classification
+  - trainer: default
+  - paths: default
+  - hydra: default
+  - help@hydra.help: inference
+  task_name: inference
+  input_csv: null
+  aggregation: auto
+  top_k: null
+  cv_dir: null
+  folds: null
+  ckpt_path: null
+  ckpt_paths: null
+  input_dir: null
+  batch_size: ${preset.batch_size}
+  num_workers: 0
+  output_file: ${paths.output_dir}/predictions.csv
+  num_classes: ${preset.classes}
+analyze:
+  defaults:
+  - data: mnist
+  - model: mnist
+  - paths: default
+  - hydra: default
+  - help@hydra.help: analyze
+  - _self_
+  task_name: analyze
+  mode: dataset
+  level: sample
+  aggregation: auto
+  top_k: null
+  spacing: null
+  tolerance: 1.0
+  mask_class: null
+  fold: null
+  cv_dir: null
+  runs: null
+  manifest: null
+  confidence: 0.0
+  launch: true
+  port: 5151
+  cache_dir: ${paths.data_dir}/analysis_cache
+  ckpt_path: null
+  similarity: null
+  method: pca
+  seed: 42
+
+groups:
+  runtime:
+    default:
+      top_k: 5
+      ema_decay: 0.999
+      swa_start: 1
+      strict_resume: true
+      output_policy: error
+      optimized_metric: null
+      task_name: train
+      run_id: ${now:%Y%m%d_%H%M%S_%f}_${hydra:runtime.choices.model}_${hydra:runtime.choices.metric}_seed${seed}_lr${oc.select:optimizer.lr,na}_bs${oc.select:data.batch_size,na}
+      tags: []
+      ckpt_path: null
+  task:
+    classification:
+      task: classification
+      preset:
+        batch_size: 128
+        classes: 10
+    regression:
+      defaults:
+      - override /loss: mse
+      - override /metric: mae
+      task: regression
+      model:
+        net:
+          output_size: 1
+      preset:
+        batch_size: 128
+        classes: 1
+    segmentation:
+      defaults:
+      - override /model: lraspp
+      - override /metric: dice
+      task: segmentation
+      preset:
+        batch_size: 8
+        classes: 2
+      data:
+        input_type: rgb
+        image_size: 128
+    detection:
+      defaults:
+      - override /model: fasterrcnn
+      - override /metric: map
+      - override /loss: detector
+      task: detection
+      preset:
+        batch_size: 2
+        classes: 2
+      data:
+        input_type: rgb
+        image_size: 320
+      plateau_monitor: val/map
+      plateau_mode: max
+  data:
+    mnist:
+      data_dir: ${paths.data_dir}
+      batch_size: ${oc.select:batch_size,128}
+      num_workers: ${oc.select:workers,0}
+      pin_memory: false
+      seed: ${oc.select:seed,null}
+      task: ${oc.select:task,classification}
+      fold_csv: auto
+      image_root: null
+      columns: &csv_columns
+        sample_id: null
+        filepath: null
+        target: null
+        fold: null
+        group_id: null
+        weight: null
+        volume_id: null
+        slice_id: null
+        volume_target: null
+        mask_path: null
+        prediction_path: null
+        boxes: null
+        labels: null
+      input_type: 2d
+      image_size: 28
+      transforms: ${transforms}
+      num_classes: ${oc.select:num_classes,10}
+  model:
+    mnist:
+      _target_: source.models.model.MNISTModule
+      net:
+        _target_: source.models.components.simple_dense_net.SimpleDenseNet
+        input_size: 784
+        lin1_size: 64
+        lin2_size: 128
+        lin3_size: 64
+        output_size: ${oc.select:num_classes,10}
+    volume:
+      _target_: source.models.model.MNISTModule
+      net:
+        _target_: source.models.model.VolumeClassifier
+        output_size: 2
+    lraspp:
+      _target_: source.models.model.lraspp
+      num_classes: ${num_classes}
+    fasterrcnn:
+      _target_: source.models.model.fasterrcnn
+      num_classes: ${num_classes}
+      size: ${data.image_size}
+  loss:
+    cross_entropy:
+      _target_: torch.nn.CrossEntropyLoss
+      label_smoothing: 0.0
+    mae:
+      _target_: torch.nn.L1Loss
+    mse:
+      _target_: torch.nn.MSELoss
+    detector:
+      _target_: builtins.sum
+      _partial_: true
+  metric:
+    accuracy:
+      monitor: val/acc
+      mode: max
+      meter:
+        _target_: source.engine.metrics.ClassificationMetrics
+        _partial_: true
+    loss:
+      monitor: val/loss
+      mode: min
+      meter:
+        _target_: source.engine.metrics.loss_meter
+        _partial_: true
+        task: ${task}
+        num_classes: ${num_classes}
+    mae:
+      monitor: val/mae
+      mode: min
+      meter:
+        _target_: source.engine.metrics.RegressionMetrics
+        _partial_: true
+    rmse:
+      monitor: val/rmse
+      mode: min
+      meter:
+        _target_: source.engine.metrics.RegressionMetrics
+        _partial_: true
+    volume_acc:
+      monitor: val/volume_acc
+      mode: max
+      meter:
+        _target_: source.engine.metrics.ClassificationMetrics
+        _partial_: true
+    volume_auc:
+      monitor: val/volume_auc
+      mode: max
+      meter:
+        _target_: source.engine.metrics.ClassificationMetrics
+        _partial_: true
+    volume_loss:
+      monitor: val/volume_loss
+      mode: min
+      meter:
+        _target_: source.engine.metrics.ClassificationMetrics
+        _partial_: true
+    dice:
+      monitor: val/dice
+      mode: max
+      meter:
+        _target_: source.engine.metrics.SegmentationMetrics
+        num_classes: ${num_classes}
+        _partial_: true
+    map:
+      monitor: val/map
+      mode: max
+      meter:
+        _target_: source.engine.metrics.DetectionMetrics
+        _partial_: true
+  optimizer:
+    adam:
+      _target_: torch.optim.Adam
+      lr: ${lr}
+      weight_decay: 0.0
+    adamw:
+      _target_: torch.optim.AdamW
+      lr: ${lr}
+      weight_decay: 0.01
+  scheduler:
+    cosine:
+      _target_: timm.scheduler.cosine_lr.CosineLRScheduler
+      T_max: ${trainer.max_epochs}
+      warmup_epochs: 0
+      warmup_lr: 1.0e-06
+      min_lr: 0.0
+      interval: epoch
+    plateau:
+      _target_: timm.scheduler.plateau_lr.PlateauLRScheduler
+      monitor: ${oc.select:plateau_monitor,val/loss}
+      mode: ${oc.select:plateau_mode,min}
+      factor: 0.1
+      patience: 10
+      warmup_epochs: 0
+      warmup_lr: 1.0e-06
+      min_lr: 0.0
+      interval: epoch
+  trainer:
+    cpu:
+      defaults:
+      - default
+      accelerator: cpu
+      devices: 1
+    ddp:
+      defaults:
+      - default
+      strategy: ddp
+      accelerator: gpu
+      devices: auto
+      sync_batchnorm: true
+    ddp_sim:
+      defaults:
+      - default
+      strategy: ddp
+      accelerator: cpu
+      devices: auto
+      sync_batchnorm: false
+    default:
+      default_root_dir: ${paths.output_dir}
+      min_epochs: 1
+      max_epochs: ${oc.select:epochs,10}
+      compile: false
+      accelerator: cpu
+      devices: 1
+      check_val_every_n_epoch: 1
+      deterministic: false
+      benchmark: false
+      strategy: auto
+      sync_batchnorm: false
+      precision: 32
+      gradient_clip_val: null
+      accumulate_grad_batches: 1
+      check_finite: true
+      val_check_interval: 1.0
+      limit_train_batches: 1.0
+      limit_val_batches: 1.0
+      overfit_batches: 0
+      fast_dev_run: false
+      detect_anomaly: false
+      profiler: null
+    gpu:
+      defaults:
+      - default
+      accelerator: gpu
+      devices: 1
+    mps:
+      defaults:
+      - default
+      accelerator: mps
+      devices: 1
+  callbacks:
+    default:
+      defaults:
+      - model_checkpoint
+      - early_stopping
+      - model_summary
+      - rich_progress_bar
+      - _self_
+      model_checkpoint:
+        dirpath: ${paths.output_dir}/checkpoints
+        filename: best
+        monitor: ${metric.monitor}
+        mode: ${metric.mode}
+        save_last: true
+        auto_insert_metric_name: false
+      early_stopping:
+        monitor: ${metric.monitor}
+        patience: 100
+        mode: ${metric.mode}
+      model_summary:
+        max_depth: -1
+    early_stopping:
+      early_stopping:
+        _target_: source.engine.callbacks.EarlyStopping
+        monitor: ???
+        min_delta: 0.0
+        patience: 3
+        verbose: false
+        mode: min
+        strict: true
+        check_finite: true
+        stopping_threshold: null
+        divergence_threshold: null
+        check_on_train_epoch_end: null
+    model_checkpoint:
+      model_checkpoint:
+        _target_: source.engine.callbacks.ModelCheckpoint
+        dirpath: null
+        filename: null
+        monitor: null
+        verbose: false
+        save_last: null
+        save_top_k: 1
+        mode: min
+        auto_insert_metric_name: true
+        save_weights_only: false
+        every_n_epochs: 1
+        keep_last_n: null
+    model_summary:
+      model_summary:
+        _target_: source.engine.callbacks.RichModelSummary
+        max_depth: 1
+    none: {}
+    rich_progress_bar:
+      rich_progress_bar:
+        _target_: source.engine.callbacks.RichProgressBar
+        live: true
+  logger:
+    aim:
+      aim:
+        _target_: source.engine.loggers.AimLogger
+        repo: ${paths.root_dir}
+        experiment: null
+        system_tracking_interval: 10
+        log_system_params: true
+        capture_terminal_logs: false
+    comet:
+      comet:
+        _target_: source.engine.loggers.CometLogger
+        project_name: torch-hydra-template
+        offline: false
+    csv:
+      csv:
+        _target_: source.engine.loggers.CSVLogger
+        save_dir: ${paths.output_dir}
+        name: csv/
+        prefix: ''
+    many_loggers:
+      defaults:
+      - csv
+      - tensorboard
+      - wandb
+    mlflow:
+      mlflow:
+        _target_: source.engine.loggers.MLFlowLogger
+        tracking_uri: sqlite:///${paths.log_dir}/mlflow.db
+        tags: null
+        experiment_name: default
+    neptune:
+      neptune:
+        _target_: source.engine.loggers.NeptuneLogger
+        project: username/torch-hydra-template
+    swanlab:
+      swanlab:
+        _target_: source.engine.loggers.SwanLabLogger
+        project: torch-hydra-template
+        name: null
+        workspace: null
+        mode: offline
+        log_dir: ${paths.output_dir}/swanlog
+        tags: ${tags}
+        job_type: ${task_name}
+    tensorboard:
+      tensorboard:
+        _target_: source.engine.loggers.TensorBoardLogger
+        save_dir: ${paths.output_dir}/tensorboard/
+        prefix: ''
+    wandb:
+      wandb:
+        _target_: source.engine.loggers.WandbLogger
+        save_dir: ${paths.output_dir}
+        offline: false
+        id: null
+        project: torch-hydra-template
+        group: ''
+        tags: []
+        job_type: ''
+  experiment:
+    example:
+      defaults:
+      - override /data: mnist
+      - override /model: mnist
+      - override /callbacks: default
+      - override /trainer: default
+      tags:
+      - mnist
+      - simple_dense_net
+      seed: 12345
+      trainer:
+        min_epochs: 10
+        max_epochs: 10
+        gradient_clip_val: 0.5
+      optimizer:
+        lr: 0.002
+      model:
+        net:
+          lin1_size: 128
+          lin2_size: 256
+          lin3_size: 64
+      data:
+        batch_size: 64
+      logger:
+        wandb:
+          tags: ${tags}
+          group: mnist
+        aim:
+          experiment: mnist
+  debug:
+    default:
+      task_name: debug
+      callbacks: null
+      logger: null
+      extras:
+        ignore_warnings: false
+        enforce_tags: false
+      hydra:
+        job_logging:
+          root:
+            level: DEBUG
+      trainer:
+        max_epochs: 1
+        accelerator: cpu
+        devices: auto
+        detect_anomaly: true
+      data:
+        num_workers: 0
+        pin_memory: false
+    fdr:
+      defaults:
+      - default
+      trainer:
+        fast_dev_run: true
+    limit:
+      defaults:
+      - default
+      trainer:
+        max_epochs: 3
+        limit_train_batches: 0.01
+        limit_val_batches: 0.05
+    overfit:
+      defaults:
+      - default
+      trainer:
+        max_epochs: 20
+        overfit_batches: 3
+      callbacks: null
+    profiler:
+      defaults:
+      - default
+      trainer:
+        max_epochs: 1
+        profiler: simple
+  extras:
+    default:
+      ignore_warnings: false
+      enforce_tags: false
+      print_config: true
+  paths:
+    default:
+      root_dir: ${oc.env:PROJECT_ROOT}
+      data_dir: ${paths.root_dir}/data/
+      log_dir: ${paths.root_dir}/logs/
+      output_dir: ${hydra:runtime.output_dir}
+      work_dir: ${hydra:runtime.cwd}
+  hydra:
+    default:
+      defaults:
+      - override hydra_logging: colorlog
+      - override job_logging: colorlog
+      run:
+        dir: ${paths.log_dir}/${oc.select:run_id,${task_name}_${now:%Y%m%d_%H%M%S_%f}}
+      sweep:
+        dir: ${paths.log_dir}/sweep_${now:%Y%m%d_%H%M%S_%f}
+        subdir: ${hydra.job.num}_${oc.select:run_id,${now:%Y%m%d_%H%M%S_%f}}
+      job_logging:
+        handlers:
+          file:
+            filename: ${hydra.runtime.output_dir}/${task_name}.log
+  hparams_search:
+    mnist_optuna:
+      defaults:
+      - override /hydra/sweeper: optuna
+      optimized_metric: ${metric.monitor}_best
+      hydra:
+        mode: MULTIRUN
+        sweeper:
+          _target_: hydra_plugins.hydra_optuna_sweeper.optuna_sweeper.OptunaSweeper
+          storage: null
+          study_name: null
+          n_jobs: 1
+          direction: ${metric.mode}imize
+          n_trials: 20
+          sampler:
+            _target_: optuna.samplers.TPESampler
+            seed: 1234
+            n_startup_trials: 10
+          params:
+            optimizer.lr: interval(0.0001, 0.1)
+            data.batch_size: choice(32, 64, 128, 256)
+            model.net.lin1_size: choice(64, 128, 256)
+            model.net.lin2_size: choice(64, 128, 256)
+            model.net.lin3_size: choice(32, 64, 128, 256)
+  help:
+    analyze:
+      header: |
+        level=sample|slice|volume; fold=1 or a CSV fold name (default: all available).
+        data.fold_csv=auto|PATH; manifest=PATH overrides the run CSV. Map data.columns.FIELD=HEADER.
+        aggregation=auto|mean|max|topk_mean|vote|weighted_mean; top_k defaults to the run or 5.
+        mode=segmentation manifest=fold.csv level=volume requires mask_path,prediction_path.
+        spacing=[D,H,W] or [H,W] in array order, tolerance=1.0, mask_class=null (binary) or label ID.
+        Review classification samples with FiftyOne. Use launch=false for local reports only.
+        python source/analyze.py mode=dataset
+        python source/analyze.py mode=oof cv_dir=logs/cv
+        python source/analyze.py mode=errors cv_dir=logs/cv confidence=0.95
+        python source/analyze.py mode=mistakes cv_dir=logs/cv
+        python source/analyze.py mode=hardness cv_dir=logs/cv
+        python source/analyze.py mode=compare runs=logs/a,logs/b
+        python source/analyze.py mode=duplicates
+        python source/analyze.py mode=duplicates ckpt_path=model.ckpt similarity=0.995
+        python source/analyze.py mode=leakage manifest=images.csv
+        python source/analyze.py mode=embeddings ckpt_path=model.ckpt method=umap
+    inference:
+      header: |
+        input_csv=images.csv reads sample_id,filepath and optional volume_id,slice_id.
+        data.input_type=2d|rgb|2.5d|3d; aggregation=auto|none|mean|max|topk_mean|vote|weighted_mean; top_k=5.
+        cv_dir uses the run fold.csv to validate checkpoint IDs, never as unlabeled input.
+        task=segmentation|detection requires input_csv; match the training num_classes.
+        MNIST inference with a single model or a fold ensemble
+        python source/inference.py cv_dir=logs/cv 'folds=[1,2]' input_dir=images
+        python source/inference.py ckpt_path=model.ckpt input_dir=images
+        python source/inference.py 'ckpt_paths=[fold0.ckpt,fold1.ckpt]' input_dir=images
+        Omit input_dir to predict the official MNIST test images.
+    train:
+      template: |
+        Usage: python source/train.py [group=option] [key=value ...]
+               torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
+
+        Options below describe the bundled presets. Defaults are in parentheses.
+        bool = true | false. Use key=value for all built-in fields.
+        Select a preset before setting its fields. Use --cfg job to inspect the result.
+
+        [Presets]
+          task                  classification (default) | regression | segmentation | detection
+          data                  mnist (default)
+          model                 mnist (default) | volume (3D) | lraspp | fasterrcnn
+          trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
+          optimizer             adam (default) | adamw
+          scheduler             plateau (default) | cosine; use '~scheduler' to disable
+          loss                  cross_entropy (classification) | mse (regression default) | mae | detector
+          metric                accuracy (classification) | loss | mae (regression default) | rmse
+                                volume_acc | volume_auc (binary) | volume_loss | dice | map
+          callbacks             default | none | model_checkpoint | early_stopping |
+                                model_summary | rich_progress_bar
+          logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
+                                comet | mlflow | neptune | many_loggers (csv+tensorboard+wandb)
+                                logger=csv,swanlab combines loggers; -m sweeps them instead
+          experiment            omitted | example (overrides several training defaults)
+          debug                 omitted | default (1 epoch) | fdr (1 batch) | limit (subset) |
+                                overfit (3 batches) | profiler (timings); disables callbacks/loggers
+          hparams_search        omitted | mnist_optuna (requires the search extra)
+          paths, extras, hydra  default; local=default is optional and machine-specific
+
+        [Run and folds]
+          lr, epochs, workers   positive learning rate (0.001), epoch count (10), workers >= 0 (0)
+          batch_size            global batch size; defaults to preset.batch_size (128/8/2)
+          num_classes           defaults to preset.classes; spatial tasks include background (2)
+          transforms.mean, transforms.std          grayscale channel lists (MNIST) or both null
+          transforms.rgb_mean, transforms.rgb_std  RGB lists or both null (default); detector normalizes internally
+          transforms.horizontal_flip, transforms.vertical_flip  training probabilities [0,1] (0)
+          data.transforms, data.num_classes        inherit transforms and num_classes
+          model.num_classes, metric.meter.num_classes  inherit num_classes on spatial heads and Dice
+          model.size            detector resize limit; inherits data.image_size
+          loss._partial_        true for detector loss reduction
+          plateau_monitor, plateau_mode  detector defaults val/map, max; others val/loss, min
+          ema                   bool (false); average after every optimizer update
+          ema_decay             number in [0,1) (0.999)
+          swa                   bool (false); average at epoch end; mutually exclusive with ema
+          swa_start             first SWA epoch (1, one-based)
+          strict_resume         bool (true); check settings, world size and data fingerprint
+          output_policy         error (default) | overwrite; use a fresh directory for resume
+          ckpt_path             null (default) | checkpoint path; resume one split only
+          seed                  integer (42) | null to skip global seeding
+          tags                  string list ([]); e.g. 'tags=[baseline,aug]'
+          task_name             string (train); controls the log filename
+          run_id                string (generated from time, model, metric, seed, LR and batch size)
+          fold                  all (default) | 1 | 1,3 | A,B; use IDs from the CSV
+                                Run python source/gen_fold.py first if you have no CSV.
+          aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
+          top_k                 positive integer (5); topk_mean uses up to this many slices
+          parallel              bool (false); one fold per visible GPU, no torchrun or DDP
+          oof                   true (default) | false
+                                Exports held-out predictions. Does not toggle epoch validation.
+                                Fast dev runs skip OOF. No separate test switch.
+
+        [Dataset and model]
+          data.data_dir              directory (paths.data_dir)
+          data.fold_csv              auto (data_dir/fold.csv) | CSV path (required)
+          data.image_root            path for relative images (default: CSV directory)
+          data.input_type            2d (default) | rgb | 2.5d | 3d
+          data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d); spatial >=64
+          CSV column overrides       null (canonical name) or original header for each key:
+                                     data.columns.sample_id, data.columns.filepath, data.columns.fold,
+                                     data.columns.target, data.columns.group_id, data.columns.volume_id,
+                                     data.columns.slice_id, data.columns.volume_target, data.columns.weight,
+                                     data.columns.mask_path, data.columns.prediction_path,
+                                       data.columns.boxes, data.columns.labels
+          data.batch_size            positive global integer (128), divisible by world size
+          data.task                  inherits task; classification | regression | segmentation | detection
+          data.seed                  integer | null (inherits seed); loader randomness
+          data.num_workers           integer >= 0 (0)
+          data.pin_memory            bool (false)
+          model.net.input_size       positive integer (784 for MNIST)
+          model.net.lin1_size        positive integer (64)
+          model.net.lin2_size        positive integer (128)
+          model.net.lin3_size        positive integer (64)
+          model.net.output_size      positive integer (10 classes for MNIST)
+
+        [Trainer]
+          trainer.accelerator              cpu (default) | auto | gpu | cuda | mps
+          trainer.devices                  1 (default) | auto | local torchrun process count
+          trainer.min_epochs               integer >= 0 (1); early stopping lower bound
+          trainer.max_epochs               positive integer (10)
+          trainer.check_val_every_n_epoch  positive integer (1)
+          trainer.default_root_dir         directory (paths.output_dir)
+          trainer.compile                  bool (false)
+          trainer.deterministic            bool (false); takes priority over benchmark
+          trainer.benchmark                bool (false); cuDNN benchmarking
+          trainer.strategy               auto (default) | ddp (requires torchrun)
+          trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
+          trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
+                                           CPU maps FP16 to BF16
+          trainer.accumulate_grad_batches  positive integer (1); align mid-epoch validation to updates
+          trainer.check_finite             bool (true); check losses, gradients and scores
+          trainer.gradient_clip_val      null (default) | positive maximum gradient norm
+          trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
+          trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
+          trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
+          trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
+          trainer.fast_dev_run           bool (false); true runs one batch per stage
+          trainer.detect_anomaly         bool (false)
+          trainer.profiler               null (off) | simple
+
+        [Optimization and metrics]
+          optimizer.lr              number >= 0 (0.001)
+          optimizer.weight_decay    number >= 0 (adam: 0.0, adamw: 0.01)
+          scheduler.interval        epoch (default) | step (cosine only, per optimizer update)
+          scheduler.warmup_epochs   non-negative integer (0); less than T_max for cosine
+          scheduler.warmup_lr       initial warmup LR (0.000001)
+          scheduler.min_lr          minimum LR (0.0)
+          scheduler.monitor         plateau: logged metric key (val/loss)
+          scheduler.mode            plateau: min (default) | max
+          scheduler.factor          plateau: multiplier in [0,1) (0.1)
+          scheduler.patience        plateau: integer >= 0 (10)
+          scheduler.T_max           cosine: positive integer (trainer.max_epochs)
+          loss.label_smoothing      number in [0,1] (0.0)
+          metric.monitor            val/acc | val/loss | val/mae | val/rmse | val/dice | val/map | custom val/<key>
+                                    val/volume_acc | val/volume_auc | val/volume_loss
+          metric.mode               max (accuracy) | min (loss, mae, rmse)
+          metric.meter.task         inherits task with metric=loss
+          metric.meter._partial_    true (required for the device-aware meter factory)
+          optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+
+        [Callbacks: defaults below use callbacks=default]
+          callbacks.rich_progress_bar.live             bool (true); false keeps summaries only
+          callbacks.model_summary.max_depth            -1 (all) | integer >= 0
+          callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
+          callbacks.model_checkpoint.filename          template (best) | null; best.ckpt + best.json track the winner
+          callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
+          callbacks.model_checkpoint.mode              min | max (metric.mode)
+          callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
+          callbacks.model_checkpoint.save_last         bool (true) | null (off)
+          callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
+          callbacks.model_checkpoint.every_n_epochs    N >= 1 (1, every epoch) | null (off)
+          callbacks.model_checkpoint.keep_last_n       null (unlimited) | N >= 1; keep N archives
+          callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
+          callbacks.model_checkpoint.verbose           bool (false)
+          callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
+          callbacks.early_stopping.mode                min | max (metric.mode)
+          callbacks.early_stopping.patience            integer >= 0 (100 validation checks)
+          callbacks.early_stopping.min_delta           number (0.0)
+          callbacks.early_stopping.strict              bool (true)
+          callbacks.early_stopping.check_finite        bool (true)
+          callbacks.early_stopping.stopping_threshold  null (off) | number
+          callbacks.early_stopping.divergence_threshold  null (off) | number
+          callbacks.early_stopping.check_on_train_epoch_end  null (auto) | true | false
+          callbacks.early_stopping.verbose             bool (false)
+
+        [Logger fields: select the matching logger first; external SDKs are optional]
+          logger.csv.save_dir                  directory (paths.output_dir)
+          logger.csv.name                      subdirectory (csv/)
+          logger.csv.prefix                    string (empty)
+          logger.swanlab.mode                  offline (default) | online | local | disabled
+          logger.swanlab.project               string (torch-hydra-template)
+          logger.swanlab.name                  string | null (auto)
+          logger.swanlab.workspace             string | null (default)
+          logger.swanlab.log_dir               directory (output_dir/swanlog)
+          logger.swanlab.tags                  string list (tags)
+          logger.swanlab.job_type              string (task_name)
+          logger.wandb.save_dir                directory (paths.output_dir)
+          logger.wandb.offline                 bool (false)
+          logger.wandb.id                      string | null (new run)
+          logger.wandb.project                 string (torch-hydra-template)
+          logger.wandb.group                   string (empty)
+          logger.wandb.tags                    string list ([])
+          logger.wandb.job_type                string (empty)
+          logger.tensorboard.save_dir          directory (output_dir/tensorboard)
+          logger.tensorboard.prefix            string (empty)
+          logger.aim.repo                      directory (paths.root_dir)
+          logger.aim.experiment                string | null (default)
+          logger.aim.system_tracking_interval  seconds (10)
+          logger.aim.log_system_params         bool (true)
+          logger.aim.capture_terminal_logs     bool (false)
+          logger.comet.project_name            string (torch-hydra-template)
+          logger.comet.offline                 bool (false)
+          logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
+          logger.mlflow.tags                   mapping | null (default)
+          logger.mlflow.experiment_name      string (default)
+          logger.neptune.project               workspace/project string
+
+        [Paths, display and custom components]
+          paths.root_dir             project directory (PROJECT_ROOT)
+          paths.data_dir             dataset directory (root_dir/data)
+          paths.log_dir              experiment directory (root_dir/logs)
+          paths.output_dir           runtime output directory; prefer hydra.run.dir
+          paths.work_dir             working directory (Hydra runtime cwd)
+          extras.ignore_warnings     bool (false)
+          extras.enforce_tags        bool (false)
+          extras.print_config        bool (true)
+          model._target_, model.net._target_, optimizer._target_,
+          scheduler._target_, loss._target_, metric.meter._target_, callbacks.<name>._target_,
+          logger.<name>._target_     importable Python class or factory; extra keys depend on it
+
+        [Hydra and sweeps]
+          hydra.run.dir              output directory (logs/<run_id>)
+          hydra.sweep.dir            sweep directory (logs/sweep_<timestamp>)
+          hydra.sweep.subdir         trial directory template (job number and run ID)
+          hydra.job_logging.root.level  DEBUG | INFO (default) | WARNING | ERROR | CRITICAL
+          hydra.job_logging.handlers.file.filename  log path (output_dir/<task_name>.log)
+          With hparams_search=mnist_optuna:
+          hydra.sweeper.direction    minimize | maximize (from metric.mode)
+          hydra.sweeper.n_trials     positive integer (20)
+          hydra.sweeper.n_jobs       positive integer (1)
+          hydra.sweeper.storage      storage URL | null (in memory)
+          hydra.sweeper.study_name   string | null (auto)
+          hydra.sweeper._target_     sweeper class (OptunaSweeper)
+          hydra.sweeper.sampler._target_  sampler class (TPESampler)
+          hydra.sweeper.sampler.seed  integer (1234)
+          hydra.sweeper.sampler.n_startup_trials  integer >= 0 (10)
+          hydra.sweeper.params       search expressions: optimizer.lr, data.batch_size,
+                                     model.net.lin1_size, model.net.lin2_size, model.net.lin3_size
+
+        [Command flags]
+          -h, --help                 this reference
+          -c, --cfg job|hydra|all    show configuration without running; --resolve expands values
+          -p, --package NAME         select a config subtree with --cfg
+          -r, --run                  single run (default)
+          -m, --multirun             sweep, e.g. -m optimizer.lr=0.001,0.003
+          -cp, --config-path PATH    replace the config search path
+          -cn, --config-name NAME    select a config (train)
+          -cd, --config-dir PATH     add a config directory
+          -i, --info                 all | config | defaults | defaults-tree | plugins | searchpath
+          -sc, --shell-completion    install=bash | uninstall=bash | install=fish | uninstall=fish
+          --experimental-rerun PATH  rerun a saved Hydra job
+          --version                  Hydra version
+          --hydra-help               Hydra flags and plugin-specific groups
+
+# Generate new folds once, independently of the training seed.
+gen_fold:
+  defaults:
+  - _self_
+  - override hydra/job_logging: disabled
+  input: null
+  images: null
+  data_dir: data
+  output: ${data_dir}/fold.csv
+  columns: *csv_columns
+  strategy: auto
+  num_folds: 5
+  seed: 42
+  overwrite: false
+  hydra:
+    run:
+      dir: .
+    output_subdir: null
+    help:
+      template: |
+        Usage: python source/gen_fold.py [key=value ...]
+        Edit gen_fold in configs/base.yaml. New folds are numbered 1 through num_folds.
+        input=CSV or images=DIR (mutually exclusive); omit both for MNIST in data_dir.
+        output=PATH defaults to fold.csv under data_dir. Never overwrite the input CSV.
+        columns.FIELD=HEADER maps CSV fields, e.g. columns.filepath=image columns.fold=cv.
+        strategy=auto|kfold|stratified_kfold|group|stratified_group|keep
+        Use kfold or group for regression; keep imports existing assignments unchanged.
+        num_folds >= 2; seed is a nonnegative 32-bit integer; overwrite=true|false.
+        $CONFIG

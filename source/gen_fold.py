@@ -1,11 +1,12 @@
 """Generate a CSV once. Existing assignments are never silently replaced."""
 
-import argparse
 import os
 from collections import Counter
 from pathlib import Path
 
+import hydra
 import rootutils
+from omegaconf import DictConfig
 
 if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
     rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
@@ -13,16 +14,18 @@ else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
 
-def generate(rows, n, start, seed, strategy):
+from source.config import CONFIG_DIR
+from source.dataset.components.manifest import check_groups, read_rows, write_rows
+
+
+def generate(rows, n, seed, strategy):
     import numpy as np
     from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
-
-    from source.dataset.components.manifest import check_groups
 
     values = list(rows.values())
     if any(r.get("fold") not in ("", None) for r in values):
         raise ValueError(
-            "Input already has fold assignments; use it directly or select --strategy keep"
+            "Input already has fold assignments; use it directly or select strategy=keep"
         )
     key = "group_id" if any(r.get("group_id") for r in values) else "volume_id"
     groups = [r.get(key) for r in values]
@@ -33,18 +36,23 @@ def generate(rows, n, start, seed, strategy):
         raise ValueError("Group splitting requires group_id or volume_id for each row")
     if "stratified" in strategy and not all(labels):
         raise ValueError("Stratification requires target or volume_target")
-    if start < 0 or not 2 <= n <= len(values):
-        raise ValueError("Expected start >= 0 and 2 <= n_splits <= sample count")
-    cls = {
+    if type(n) is not int or not 2 <= n <= len(values):
+        raise ValueError("Expected 2 <= num_folds <= sample count")
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("seed must be a nonnegative 32-bit integer")
+    splitters = {
         "kfold": KFold,
         "stratified_kfold": StratifiedKFold,
         "group": GroupKFold,
         "stratified_group": StratifiedGroupKFold,
-    }[strategy]
+    }
+    if strategy not in splitters:
+        raise ValueError(f"Unknown strategy: {strategy}")
+    cls = splitters[strategy]
     splitter = cls(n_splits=n, shuffle=True, random_state=seed)
     for fold, (_, indices) in enumerate(
         splitter.split(np.arange(len(rows)), labels, groups if "group" in strategy else None),
-        start,
+        1,
     ):
         for i in indices:
             values[i]["fold"] = fold
@@ -53,93 +61,58 @@ def generate(rows, n, start, seed, strategy):
         raise ValueError("One or more generated folds are empty")
 
 
-def main():
-    from source.dataset.components.manifest import check_groups, read_rows, write_rows
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument(
-        "--input",
-        type=Path,
-        help="CSV with sample_id or filepath; relative paths use the CSV directory",
-    )
-    inputs.add_argument(
-        "--images",
-        type=Path,
-        help="Flat images or class folders; the first directory is the class name",
-    )
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=Path("data"),
-        help="MNIST directory when no input is supplied",
-    )
-    parser.add_argument("--output", type=Path, help="Default: DATA_DIR/fold.csv")
-    parser.add_argument(
-        "--column",
-        action="append",
-        default=[],
-        metavar="FIELD=HEADER",
-        help="Repeat to map sample_id, filepath, target, fold, volume_id, group_id or slice_id",
-    )
-    parser.add_argument(
-        "--strategy",
-        choices=["auto", "keep", "kfold", "stratified_kfold", "group", "stratified_group"],
-        default="auto",
-        help="Use keep for an already split CSV; use kfold or group for regression",
-    )
-    parser.add_argument("--num-folds", type=int, default=5)
-    parser.add_argument("--start", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--overwrite", action="store_true")
-    args = parser.parse_args()
-    output = args.output or args.data_dir / "fold.csv"
-    if args.input and output.resolve() == args.input.resolve():
-        parser.error("Never overwrite the input manifest")
-    if output.exists() and not args.overwrite:
-        parser.error(f"{output} already exists; pass --overwrite explicitly")
-    if args.strategy == "keep" and not args.input:
-        parser.error("keep requires --input")
-    if args.input:
-        rows = read_rows(
-            args.input,
-            dict(pair.split("=", 1) for pair in args.column),
-            require_fold=args.strategy == "keep",
-        )
-    elif args.images:
+@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="gen_fold")
+def main(cfg: DictConfig):
+    if cfg.input and cfg.images:
+        raise ValueError("Choose either input or images")
+    if type(cfg.overwrite) is not bool:
+        raise ValueError("overwrite must be true or false")
+    output = Path(cfg.output).expanduser()
+    if cfg.input and output.resolve() == Path(cfg.input).expanduser().resolve():
+        raise ValueError("Never overwrite the input manifest")
+    if output.exists() and not cfg.overwrite:
+        raise FileExistsError(f"{output} already exists; set overwrite=true explicitly")
+    if cfg.strategy == "keep" and not cfg.input:
+        raise ValueError("strategy=keep requires input=CSV")
+    if cfg.input:
+        rows = read_rows(cfg.input, cfg.columns, require_fold=cfg.strategy == "keep")
+    elif cfg.images:
+        images = Path(cfg.images).expanduser()
         from torchvision.datasets.folder import IMG_EXTENSIONS
 
         files = sorted(
             p
-            for p in args.images.rglob("*")
+            for p in images.rglob("*")
             if p.is_file()
             and p.name.lower().endswith((*IMG_EXTENSIONS, ".npy", ".nii", ".nii.gz"))
         )
         if not files:
-            parser.error("No supported images found")
-        classes = {p.relative_to(args.images).parts[0] for p in files if p.parent != args.images}
-        if classes and any(p.parent == args.images for p in files):
-            parser.error("Do not mix flat images and class directories; supply --input instead")
+            raise ValueError("No supported images found")
+        classes = {p.relative_to(images).parts[0] for p in files if p.parent != images}
+        if classes and any(p.parent == images for p in files):
+            raise ValueError(
+                "Do not mix flat images and class directories; supply input=CSV instead"
+            )
         labels = {name: i for i, name in enumerate(sorted(classes))}
         print("Class mapping:", labels or "No labels; fill target before training")
         rows = {
             i: {
                 "sample_id": i,
                 "filepath": str(p.resolve()),
-                "target": labels.get(p.relative_to(args.images).parts[0], ""),
+                "target": labels.get(p.relative_to(images).parts[0], ""),
             }
             for i, p in enumerate(files)
         }
     else:
         from torchvision.datasets import MNIST
 
-        pool = MNIST(args.data_dir, train=True, download=True)
+        pool = MNIST(cfg.data_dir, train=True, download=True)
         rows = {i: {"sample_id": i, "target": int(y)} for i, y in enumerate(pool.targets)}
-    if args.strategy == "keep":
+    if cfg.strategy == "keep":
         check_groups(rows)
     else:
-        generate(rows, args.num_folds, args.start, args.seed, args.strategy)
-    write_rows(rows, output, overwrite=args.overwrite)
+        generate(rows, cfg.num_folds, cfg.seed, cfg.strategy)
+    write_rows(rows, output, overwrite=cfg.overwrite)
 
     print(
         f"{output}: {len(rows)} samples; counts={dict(Counter(r['fold'] for r in rows.values()))}"

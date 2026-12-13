@@ -24,7 +24,13 @@ def extract(cfg, records):
     )
     try:
         rows = {i: {**row, "sample_id": i} for i, row in records.items()}
-        dataset = CSVImages(rows, cfg.data.input_type, cfg.data.image_size, predict=True)
+        dataset = CSVImages(
+            rows,
+            cfg.data.input_type,
+            cfg.data.image_size,
+            predict=True,
+            transforms=cfg.data.transforms,
+        )
         for inputs in DataLoader(dataset, batch_size=cfg.data.batch_size):
             model(inputs)
     finally:

@@ -35,7 +35,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           python -m pip check
-          train_command debug=fdr extras.print_config=false "paths.data_dir=$GITHUB_WORKSPACE/data"
+          gen_fold "data_dir=$GITHUB_WORKSPACE/data" "output=$RUNNER_TEMP/fold.csv"
+          train_command fold=1 "data.fold_csv=$RUNNER_TEMP/fold.csv" debug=fdr extras.print_config=false "paths.data_dir=$GITHUB_WORKSPACE/data"
           inference_command --help
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'

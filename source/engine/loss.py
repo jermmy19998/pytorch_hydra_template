@@ -4,4 +4,5 @@ from hydra.utils import instantiate
 
 
 def build_loss(config, device):
-    return instantiate(config).to(device)
+    loss = instantiate(config)
+    return loss.to(device) if hasattr(loss, "to") else loss

@@ -1,6 +1,0 @@
-monitor: val/loss
-mode: min
-meter:
-  _target_: source.engine.metrics.loss_meter
-  _partial_: true
-  task: ${task}

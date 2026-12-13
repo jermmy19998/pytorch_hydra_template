@@ -13,7 +13,7 @@ from tests.helpers.run_sh_command import run_ddp
 
 
 def test_train_fast_dev_run(cfg_train: DictConfig) -> None:
-    """Run for 1 train, val and test step.
+    """Run for 1 train and validation step.
 
     :param cfg_train: A DictConfig containing a valid training configuration.
     """
@@ -26,7 +26,7 @@ def test_train_fast_dev_run(cfg_train: DictConfig) -> None:
 
 @RunIf(min_gpus=1)
 def test_train_fast_dev_run_gpu(cfg_train: DictConfig) -> None:
-    """Run for 1 train, val and test step on GPU.
+    """Run for 1 train and validation step on GPU.
 
     :param cfg_train: A DictConfig containing a valid training configuration.
     """
@@ -67,39 +67,32 @@ def test_train_epoch_double_val_loop(cfg_train: DictConfig) -> None:
 
 @pytest.mark.slow
 def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
-    """Train and test a checkpoint under torchrun using tiny offline MNIST-format files."""
-    args = [
-        "trainer=ddp_sim",
-        "logger=csv",
-        "data.batch_size=16",
-        "data.train_val_test_split=[24,8,32]",
-        f"paths.data_dir={tiny_mnist.as_posix()}",
-    ]
-    results = []
-    for stage in ("train", "test"):
-        folder = tmp_path / stage
-        extra = (
-            ["trainer.max_epochs=2", "seed=0"]
-            if stage == "train"
-            else [
-                "train=false",
-                f"ckpt_path={tmp_path.as_posix()}/train/checkpoints/last.ckpt",
-            ]
-        )
-        if stage == "train":
-            extra.append("callbacks.model_checkpoint.save_top_k=0")
-        run_ddp(
-            ["source/train.py", *args, *extra, f"hydra.run.dir={folder.as_posix()}"],
-            timeout=120,
-        )
-        with (folder / "csv/metrics.csv").open() as file:
-            rows = list(csv.DictReader(file))
-        assert len(rows) == (5 if stage == "train" else 1)
-        results.append(rows[-1]["test/acc"])
-    assert results[0] and results[0] == results[1]
-    state = torch.load(
-        tmp_path / "train/checkpoints/last.ckpt", map_location="cpu", weights_only=True
+    """Check full, unpadded OOF coverage and independent rank RNG states."""
+    run_ddp(
+        [
+            "source/train.py",
+            "trainer=ddp_sim",
+            "logger=csv",
+            "fold=0",
+            "data.batch_size=16",
+            f"paths.data_dir={tiny_mnist.as_posix()}",
+            "trainer.max_epochs=2",
+            "seed=0",
+            "callbacks.model_checkpoint.save_top_k=0",
+            f"hydra.run.dir={tmp_path.as_posix()}/train",
+        ],
+        timeout=120,
     )
+    folder = tmp_path / "train/fold_0"
+    with (folder / "csv/metrics.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert (
+        len(rows) == 5 and rows[-1]["oof/acc"] and not any(k.startswith("test/") for k in rows[-1])
+    )
+    with (folder / "oof.csv").open() as f:
+        ids = [r["sample_id"] for r in csv.DictReader(f)]
+    assert len(ids) == len(set(ids)) == 7
+    state = torch.load(folder / "checkpoints/last.ckpt", map_location="cpu", weights_only=True)
     assert len(state["rank_rng"]) == 2
     assert not torch.equal(state["rank_rng"][0]["rng"], state["rank_rng"][1]["rng"])
 
@@ -115,42 +108,52 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
         cfg_train.trainer.max_epochs = 1
 
     HydraConfig().set_config(cfg_train)
-    metric_dict_1, _ = train(cfg_train)
+    metric_dict_1, first = train(cfg_train)
 
-    files = os.listdir(tmp_path / "checkpoints")
+    files = os.listdir(tmp_path / "fold_0/checkpoints")
     assert "last.ckpt" in files
     assert "best.ckpt" in files
 
     with open_dict(cfg_train):
-        cfg_train.ckpt_path = str(tmp_path / "checkpoints" / "last.ckpt")
+        cfg_train.ckpt_path = str(tmp_path / "fold_0/checkpoints" / "last.ckpt")
         cfg_train.trainer.max_epochs = 2
 
-    metric_dict_2, _ = train(cfg_train)
+    metric_dict_2, second = train(cfg_train)
 
-    files = os.listdir(tmp_path / "checkpoints")
+    files = os.listdir(tmp_path / "fold_0/checkpoints")
     assert "best.ckpt" in files
     assert "epoch_002.ckpt" not in files
 
-    assert metric_dict_1["train/acc"] < metric_dict_2["train/acc"]
-    assert metric_dict_1["val/acc"] < metric_dict_2["val/acc"]
+    assert second["global_step"] == 2 * first["global_step"]
+    assert metric_dict_2["val/acc_best"] >= metric_dict_1["val/acc_best"]
 
 
-@pytest.mark.slow
 def test_checkpoint_only(tmp_path, cfg_train):
-    """Testing saved weights should reproduce the score without another optimizer step."""
+    """Loading the selected weights reproduces validation without training."""
+    from source.dataset.loader import oof_loader
+    from source.engine import valid_one_epoch
+    from source.engine.checkpoint import load_weights
+
     HydraConfig().set_config(cfg_train)
-    trained, _ = train(cfg_train)
-    cfg_train.train = False
-    cfg_train.ckpt_path = str(tmp_path / "checkpoints" / "last.ckpt")
-    tested, objects = train(cfg_train)
-    assert objects["optimizer"] is None and objects["global_step"] == 0
-    assert set(tested) == {"test/loss", "test/acc"}
-    assert tested["test/acc"] > 0
-    for key, score in tested.items():
-        assert score.item() == pytest.approx(trained[key].item())
+    trained, objects = train(cfg_train)
+    model = objects["model"]
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+    load_weights(model, objects["best_model_path"])
+    scores = valid_one_epoch(
+        model, oof_loader(cfg_train.data, objects["split"], 8), objects["criterion"], "cpu"
+    )
+    assert scores["acc"] == pytest.approx(trained["oof/acc"].item())
+    assert scores["loss"] == pytest.approx(trained["oof/loss"].item())
 
 
-def test_checkpoint_required_for_test_only(cfg_train):
-    cfg_train.train = False
-    with pytest.raises(ValueError, match="ckpt_path"):
-        train(cfg_train)
+@pytest.mark.parametrize("arg", ["train=false", "+train=false", "test=false", "++test=true"])
+def test_no_test_switch(arg, monkeypatch):
+    import sys
+
+    from source.engine.distributed import distributed_cli
+
+    monkeypatch.setattr(sys, "argv", ["train", arg])
+    with pytest.raises(SystemExit, match="removed"):
+        distributed_cli(lambda: None, worker=None)()

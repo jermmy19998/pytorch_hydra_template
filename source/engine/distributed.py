@@ -61,13 +61,12 @@ def distributed_cli(main, *, worker):
     def entry(*args, **kwargs):
         # Accept pre-migration CLI overrides without passing training options to the model.
         overrides = fold_overrides(sys.argv[1:])
-        # Older scripts added trainer fields before they had YAML defaults.
-        overrides = ["+" + a if a.startswith("+trainer.") else a for a in overrides]
-        if any(arg.lstrip("+").partition("=")[0] == "test" for arg in overrides):
-            raise SystemExit(
-                "The test option was removed. Use oof=true/false for fold training "
-                "or train=false ckpt_path=... for checkpoint evaluation."
-            )
+        for arg in overrides:
+            key = arg.lstrip("+").partition("=")[0]
+            if key in ("train", "test", "data.fold", "data.folds"):
+                raise SystemExit(
+                    f"{key} was removed. Use fold=... and oof=true/false or source/inference.py."
+                )
         # Preserve Hydra's Cartesian logger sweep in multirun mode.
         if not {"-m", "--multirun"}.intersection(overrides):
             overrides = [
@@ -76,14 +75,7 @@ def distributed_cli(main, *, worker):
                 else arg
                 for arg in overrides
             ]
-        sys.argv[1:] = [
-            a.removeprefix("model.")
-            if a.startswith(("model.optimizer.", "model.scheduler."))
-            else a.replace("model.compile=", "trainer.compile=", 1)
-            if a.startswith("model.compile=")
-            else a
-            for a in overrides
-        ]
+        sys.argv[1:] = overrides
         if int(os.environ.get("WORLD_SIZE", "1")) == 1:
             return main(*args, **kwargs)
         # Use torchrun's env:// store before choosing the backend from the Hydra config.
@@ -127,7 +119,8 @@ def launch(cfg, execute):
         "trainer",
         "callbacks",
         "paths",
-        "train",
+        "fold",
+        "parallel",
         "task",
         "aggregation",
         "top_k",

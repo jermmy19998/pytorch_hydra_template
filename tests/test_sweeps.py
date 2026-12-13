@@ -10,7 +10,7 @@ overrides = ["logger=[]"]
 
 
 @pytest.mark.slow
-def test_experiments(tmp_path: Path) -> None:
+def test_experiments(tmp_path: Path, tiny_mnist) -> None:
     """Test running all available experiment configs with `fast_dev_run=True.`
 
     :param tmp_path: The temporary logging path.
@@ -18,15 +18,17 @@ def test_experiments(tmp_path: Path) -> None:
     command = [
         startfile,
         "-m",
+        f"paths.data_dir={tiny_mnist.as_posix()}",
+        "fold=0",
         "experiment=glob(*)",
         "hydra.sweep.dir=" + tmp_path.as_posix(),
-        "++trainer.fast_dev_run=true",
+        "trainer.fast_dev_run=true",
     ] + overrides
     run_sh_command(command)
 
 
 @pytest.mark.slow
-def test_hydra_sweep(tmp_path: Path) -> None:
+def test_hydra_sweep(tmp_path: Path, tiny_mnist) -> None:
     """Test default hydra sweep.
 
     :param tmp_path: The temporary logging path.
@@ -34,16 +36,18 @@ def test_hydra_sweep(tmp_path: Path) -> None:
     command = [
         startfile,
         "-m",
+        f"paths.data_dir={tiny_mnist.as_posix()}",
+        "fold=0",
         "hydra.sweep.dir=" + tmp_path.as_posix(),
-        "model.optimizer.lr=0.005,0.01",
-        "++trainer.fast_dev_run=true",
+        "optimizer.lr=0.005,0.01",
+        "trainer.fast_dev_run=true",
     ] + overrides
 
     run_sh_command(command)
 
 
 @pytest.mark.slow
-def test_hydra_sweep_ddp_sim(tmp_path: Path) -> None:
+def test_hydra_sweep_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
     """Test default hydra sweep with ddp sim.
 
     :param tmp_path: The temporary logging path.
@@ -51,19 +55,20 @@ def test_hydra_sweep_ddp_sim(tmp_path: Path) -> None:
     command = [
         startfile,
         "-m",
+        f"paths.data_dir={tiny_mnist.as_posix()}",
+        "fold=0",
         "hydra.sweep.dir=" + tmp_path.as_posix(),
         "trainer=ddp_sim",
         "trainer.max_epochs=3",
-        "+trainer.limit_train_batches=0.01",
-        "+trainer.limit_val_batches=0.1",
-        "+trainer.limit_test_batches=0.1",
-        "model.optimizer.lr=0.005,0.01,0.02",
+        "trainer.limit_train_batches=0.01",
+        "trainer.limit_val_batches=0.1",
+        "optimizer.lr=0.005,0.01,0.02",
     ] + overrides
     run_ddp(command)
 
 
 @pytest.mark.slow
-def test_optuna_sweep(tmp_path: Path) -> None:
+def test_optuna_sweep(tmp_path: Path, tiny_mnist) -> None:
     """Test Optuna hyperparam sweeping.
 
     :param tmp_path: The temporary logging path.
@@ -71,18 +76,20 @@ def test_optuna_sweep(tmp_path: Path) -> None:
     command = [
         startfile,
         "-m",
+        f"paths.data_dir={tiny_mnist.as_posix()}",
+        "fold=0",
         "hparams_search=mnist_optuna",
         "hydra.sweep.dir=" + tmp_path.as_posix(),
         "hydra.sweeper.n_trials=10",
         "hydra.sweeper.sampler.n_startup_trials=5",
-        "++trainer.fast_dev_run=true",
+        "trainer.fast_dev_run=true",
     ] + overrides
     run_sh_command(command)
 
 
 @RunIf(wandb=True)
 @pytest.mark.slow
-def test_optuna_sweep_ddp_sim_wandb(tmp_path: Path) -> None:
+def test_optuna_sweep_ddp_sim_wandb(tmp_path: Path, tiny_mnist) -> None:
     """Test Optuna sweep with wandb logging and ddp sim.
 
     :param tmp_path: The temporary logging path.
@@ -90,14 +97,15 @@ def test_optuna_sweep_ddp_sim_wandb(tmp_path: Path) -> None:
     command = [
         startfile,
         "-m",
+        f"paths.data_dir={tiny_mnist.as_posix()}",
+        "fold=0",
         "hparams_search=mnist_optuna",
         "hydra.sweep.dir=" + tmp_path.as_posix(),
         "hydra.sweeper.n_trials=5",
         "trainer=ddp_sim",
         "trainer.max_epochs=3",
-        "+trainer.limit_train_batches=0.01",
-        "+trainer.limit_val_batches=0.1",
-        "+trainer.limit_test_batches=0.1",
+        "trainer.limit_train_batches=0.01",
+        "trainer.limit_val_batches=0.1",
         "logger=wandb",
     ]
     run_ddp(command)

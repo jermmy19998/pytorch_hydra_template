@@ -175,7 +175,7 @@ class SwanLabLogger:
         self.run = self.sdk.init(config=params, **options)
 
     def log_metrics(self, metrics, step):
-        # Train, validation and test can share a global step; log epoch only once.
+        # Train, validation and OOF can share a global step; log epoch only once.
         values = dict(metrics)
         if self.last_epoch_step == step:
             values.pop("epoch", None)

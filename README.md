@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.7.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.8.0</h1>
 
 <div align="center">
 
@@ -12,9 +12,9 @@
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-FAB040?logo=pre-commit)](.pre-commit-config.yaml)
 <br>
 
-<a href="configs/logger/wandb.yaml"><img src="docs/assets/wandb.svg" height="36" alt="Weights &amp; Biases"></a>&nbsp;&nbsp;
-<a href="configs/logger/swanlab.yaml"><img src="docs/assets/swanlab.svg" height="36" alt="SwanLab"></a>&nbsp;&nbsp;
-<a href="configs/analyze.yaml"><img src="docs/assets/fiftyone.png" height="36" alt="FiftyOne"></a>
+<a href="configs/base.yaml"><img src="docs/assets/wandb.svg" height="36" alt="Weights &amp; Biases"></a>&nbsp;&nbsp;
+<a href="configs/base.yaml"><img src="docs/assets/swanlab.svg" height="36" alt="SwanLab"></a>&nbsp;&nbsp;
+<a href="configs/base.yaml"><img src="docs/assets/fiftyone.png" height="36" alt="FiftyOne"></a>
 
 [![Tests](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml)
 [![Code quality](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml)
@@ -25,9 +25,11 @@
 
 </div>
 
-A native PyTorch + Hydra template for single-device training, distributed training and cross-validation. 🚀
+Train **classification, regression, 2D semantic segmentation and object detection** with one native PyTorch training loop. Run on a single device, distribute a fold with `torchrun` or train independent folds in parallel.
 
-[Use existing CSV folds](#csv-folds-and-volume-review) or generate a split once. Train on 2D images, neighboring slices (2.5D) or native 3D volumes, then review out-of-fold (OOF) predictions by sample or volume.
+[Start with MNIST](#getting-started) · [Choose a task](#task-and-experiment-settings) · [Prepare a fold CSV](#csv-folds-and-volume-review)
+
+Use [train.yaml](configs/train.yaml) for daily experiments and [base.yaml](configs/base.yaml) for shared presets. Bring an existing split or generate it once. Training, out-of-fold (OOF) validation and review reuse the same sample IDs.
 
 > **Attribution:** This project is adapted from [ashleve/lightning-hydra-template](https://github.com/ashleve/lightning-hydra-template) and retains the upstream [MIT license and copyright notice](LICENSE). This native PyTorch version is maintained independently. Its releases are not upstream releases.
 
@@ -44,7 +46,7 @@ git clone https://github.com/jermmy19998/pytorch_hydra_template.git
 cd pytorch_hydra_template
 ```
 
-Run the following commands from the repository root in Linux Bash. Choose **one** environment. Both options install the project and the `dev` and `search` extras from `requirements.txt`.
+Run the following commands from the repository root in Linux Bash. Choose **one** environment. Both options install the project and the `dev` and `search` extras from `pyproject.toml`.
 
 For SwanLab tracking and the FiftyOne viewer, run the last command in your chosen block. Skip it for CSV training and offline error reports (`launch=false`).
 
@@ -53,7 +55,7 @@ For SwanLab tracking and the FiftyOne viewer, run the last command in your chose
 ```bash
 uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-uv pip install -r requirements.txt
+uv pip install -e '.[dev,search]'
 # Optional: experiment tracking and visual error analysis
 uv pip install -e ".[swanlab,fiftyone]"
 ```
@@ -72,17 +74,53 @@ python -m pip install -e ".[swanlab,fiftyone]"
 ```bash
 python -m pip check
 python source/train.py --help
-python source/train.py debug=fdr data.fold_csv=null
-python source/train.py data.fold_csv=null trainer.max_epochs=1 logger=csv seed=0
+test -f data/fold.csv || python source/gen_fold.py
+python source/train.py debug=fdr fold=1
+python source/train.py fold=1 trainer.max_epochs=1 logger=csv seed=0
 ```
 
 Dependencies and CLI entry points are defined in `pyproject.toml`. Reinstall the editable package after moving the checkout. The installed commands `train_command`, `inference_command` and `analyze_command` also work outside the repository.
 
-With `data.fold_csv=null`, the example ignores any local fold table. The first run downloads MNIST into `data/`. Defaults: CPU, 10 epochs, batch size 128, Adam LR 0.001. The official training set supplies 55,000 training and 5,000 validation images; all 10,000 official test images stay separate. Use `data.split=legacy` only to reproduce the older pooled split. For NIfTI files, install `python -m pip install -e ".[volumes]"`. NPY needs no extra package.
+The examples assume a fresh MNIST workspace. Skip generation if you already have a CSV and use your own fold IDs. Training requires `data/fold.csv` or `data.fold_csv=PATH`; it never creates splits or evaluates a test set. The generator downloads MNIST if needed. For NIfTI, install `python -m pip install -e ".[volumes]"`.
 
-## Training options in v0.7.0
+## Task and experiment settings
 
-`task=classification` is the default. `task=regression` predicts a single number with MSE and MAE by default. The example treats the digit as a numeric target. Replace the data in [dataset.py](source/dataset/dataset.py); [loader.py](source/dataset/loader.py) handles loaders and samplers. Regression uses shuffled folds, not class stratification.
+Edit [train.yaml](configs/train.yaml) for daily settings: task (in `defaults`), folds, learning rate, epochs, batch size, workers, class count and transforms. [base.yaml](configs/base.yaml) holds the less frequently changed Hydra presets and CLI help. Existing overrides such as `optimizer.lr` still work and take precedence over `lr`. For programmatic Hydra composition, import `source.config` first.
+
+All tasks share `train_one_epoch` and `valid_one_epoch`. [Task adapters](source/engine/tasks.py) prepare batches and interpret model outputs. The two spatial presets use RGB images and torchvision models initialized without downloads. Set `num_classes` **including background 0** (default 2). Training flips are paired with masks or boxes; validation, OOF and inference never flip. Use `transforms.rgb_mean` and `transforms.rgb_std` together for segmentation. Detection normalizes internally.
+
+- **2D semantic segmentation** (`task=segmentation`): LR-ASPP, 128×128 by default. Use aligned single-channel masks containing class IDs, not scaled colors. Dice and IoU are foreground macro scores on the resized grid. OOF writes discrete PNG masks at the original resolution for separate review.
+- **2D object detection** (`task=detection`): Faster R-CNN, resize limit 320. Supply JSON arrays of original pixel `[x1,y1,x2,y2]` boxes and integer labels starting at 1. Empty arrays denote negatives. Each validation fold needs an annotated object. Validation uses COCO mAP and AP50, not loss. Use EMA rather than SWA. OOF includes predicted boxes, labels and scores.
+
+Example `data/seg.csv` and `data/det.csv` (paths relative to each CSV):
+
+```csv
+sample_id,filepath,fold,mask_path
+a,images/a.png,1,masks/a.png
+b,images/b.png,2,masks/b.png
+```
+
+```csv
+sample_id,filepath,fold,boxes,labels
+a,images/a.png,1,"[[2,3,40,50]]",[1]
+b,images/b.png,2,"[[3,5,32,34]]",[1]
+c,images/c.png,2,[],[]
+```
+
+```bash
+python source/train.py task=classification fold=1 epochs=3 lr=0.0003 batch_size=64 workers=2
+python source/train.py task=segmentation data.fold_csv=data/seg.csv fold=all epochs=5 transforms.horizontal_flip=0.5 hydra.run.dir=logs/seg
+python source/train.py task=detection data.fold_csv=data/det.csv fold=all epochs=5 batch_size=2 hydra.run.dir=logs/det
+python source/inference.py task=segmentation cv_dir=logs/seg input_csv=data/unseen.csv
+python source/inference.py task=detection cv_dir=logs/det input_csv=data/unseen.csv
+python source/analyze.py mode=segmentation manifest=logs/seg/oof.csv launch=false
+```
+
+For unseen images `sample_id,filepath` is enough. Match training `task` and `num_classes`. Multi-fold inference averages segmentation probabilities or applies class-wise NMS to detections (IoU 0.5, up to 100 per image).
+
+## Training options
+
+`task=classification` is the default. `task=regression` predicts a single number with MSE and MAE by default. The example treats the digit as a numeric target. Replace the data in [dataset.py](source/dataset/dataset.py); [loader.py](source/dataset/loader.py) handles loaders and samplers. Both tasks read the same CSV contract. For continuous regression targets, generate folds with `strategy=kfold` or `strategy=group`.
 
 Both schedules use timm. Plateau steps by epoch; cosine can also step per optimizer update. An accumulation window averages samples, including a shorter final window. EMA updates after each successful optimizer step; SWA averages epochs and recalibrates BatchNorm on training data. Choose one. Validation, best weights, OOF and inference use the same selected weights. Full checkpoints also store the raw model and averaging state. `trainer.check_finite=true` checks losses, gradients and metrics. `strict_resume=true` checks the recorded configuration, data fingerprint and world size; keep cosine `scheduler.T_max` fixed when resuming.
 
@@ -125,21 +163,21 @@ Use `--cfg job` to preview the composed configuration before training, `--hydra-
 
 ### Training parameter reference
 
-Expand a section to see the same options as `train.py --help`. Built-in trainer fields use `key=value` directly.
+Expand a section to see the same options as `train.py --help`. Built-in trainer fields use `key=value` directly. After editing `configs/base.yaml`, run `python scripts/sync_help.py` to refresh both references.
 
 <details>
 <summary>Presets</summary>
 
 ```text
-  task                  classification (default) | regression (scalar)
+  task                  classification (default) | regression | segmentation | detection
   data                  mnist (default)
-  model                 mnist (default) | volume (3D)
+  model                 mnist (default) | volume (3D) | lraspp | fasterrcnn
   trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
   optimizer             adam (default) | adamw
   scheduler             plateau (default) | cosine; use '~scheduler' to disable
-  loss                  cross_entropy (classification) | mse (regression default) | mae
+  loss                  cross_entropy (classification) | mse (regression default) | mae | detector
   metric                accuracy (classification) | loss | mae (regression default) | rmse
-                        volume_acc | volume_auc (binary) | volume_loss
+                        volume_acc | volume_auc (binary) | volume_loss | dice | map
   callbacks             default | none | model_checkpoint | early_stopping |
                         model_summary | rich_progress_bar
   logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -158,30 +196,35 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
 <summary>Run and folds</summary>
 
 ```text
-  train                 bool (true); false evaluates ckpt_path without training
+  lr, epochs, workers   positive learning rate (0.001), epoch count (10), workers >= 0 (0)
+  batch_size            global batch size; defaults to preset.batch_size (128/8/2)
+  num_classes           defaults to preset.classes; spatial tasks include background (2)
+  transforms.mean, transforms.std          grayscale channel lists (MNIST) or both null
+  transforms.rgb_mean, transforms.rgb_std  RGB lists or both null (default); detector normalizes internally
+  transforms.horizontal_flip, transforms.vertical_flip  training probabilities [0,1] (0)
+  data.transforms, data.num_classes        inherit transforms and num_classes
+  model.num_classes, metric.meter.num_classes  inherit num_classes on spatial heads and Dice
+  model.size            detector resize limit; inherits data.image_size
+  loss._partial_        true for detector loss reduction
+  plateau_monitor, plateau_mode  detector defaults val/map, max; others val/loss, min
   ema                   bool (false); average after every optimizer update
   ema_decay             number in [0,1) (0.999)
   swa                   bool (false); average at epoch end; mutually exclusive with ema
   swa_start             first SWA epoch (1, one-based)
   strict_resume         bool (true); check settings, world size and data fingerprint
   output_policy         error (default) | overwrite; use a fresh directory for resume
-  ckpt_path             null (default) | checkpoint path; resume/evaluate one split only
+  ckpt_path             null (default) | checkpoint path; resume one split only
   seed                  integer (42) | null to skip global seeding
-  tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
+  tags                  string list ([]); e.g. 'tags=[baseline,aug]'
   task_name             string (train); controls the log filename
   run_id                string (generated from time, model, metric, seed, LR and batch size)
-  fold                  1 | 1,3 | A,B | all; default all with CSV, standard otherwise
-                        CSV IDs are used as written; legacy MNIST without CSV uses 0..K-1
-  data.folds            null (default) | all | list, e.g. 'data.folds=[1,3]'
-  data.fold             null (default) | one ID; legacy layout without fold_N/
-                        Choose only one of fold, data.fold and data.folds.
-  data.num_folds        integer >= 2 (5); only for legacy MNIST without CSV
-  data.fold_seed        integer (42); keep fixed across folds
+  fold                  all (default) | 1 | 1,3 | A,B; use IDs from the CSV
+                        Run python source/gen_fold.py first if you have no CSV.
   aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
   top_k                 positive integer (5); topk_mean uses up to this many slices
   parallel              bool (false); one fold per visible GPU, no torchrun or DDP
-  oof                   null (auto: on only for fold training) | true | false
-                        Requires fold training when true. Does not toggle epoch validation.
+  oof                   true (default) | false
+                        Exports held-out predictions. Does not toggle epoch validation.
                         Fast dev runs skip OOF. No separate test switch.
 ```
 
@@ -192,20 +235,18 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
 
 ```text
   data.data_dir              directory (paths.data_dir)
-  data.fold_csv              auto (data_dir/fold.csv) | CSV path | null (legacy MNIST)
+  data.fold_csv              auto (data_dir/fold.csv) | CSV path (required)
   data.image_root            path for relative images (default: CSV directory)
   data.input_type            2d (default) | rgb | 2.5d | 3d
-  data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d)
+  data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d); spatial >=64
   CSV column overrides       null (canonical name) or original header for each key:
                              data.columns.sample_id, data.columns.filepath, data.columns.fold,
                              data.columns.target, data.columns.group_id, data.columns.volume_id,
                              data.columns.slice_id, data.columns.volume_target, data.columns.weight,
-                             data.columns.mask_path, data.columns.prediction_path
+                             data.columns.mask_path, data.columns.prediction_path,
+                               data.columns.boxes, data.columns.labels
   data.batch_size            positive global integer (128), divisible by world size
-  data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
-  data.split                 official (default) | legacy (pool train and test)
-  data.task                  inherits task; stratified classification or shuffled regression
-  data.split_seed            integer (42); standard split only
+  data.task                  inherits task; classification | regression | segmentation | detection
   data.seed                  integer | null (inherits seed); loader randomness
   data.num_workers           integer >= 0 (0)
   data.pin_memory            bool (false)
@@ -241,7 +282,6 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
   trainer.val_check_interval     positive batch count | fraction in (0,1] (1.0)
   trainer.limit_train_batches    positive batch count | fraction in (0,1] (1.0)
   trainer.limit_val_batches      positive batch count | fraction in (0,1] (1.0)
-  trainer.limit_test_batches     positive batch count | fraction in (0,1] (1.0)
   trainer.overfit_batches        0 (off) | positive count | fraction in (0,1]
   trainer.fast_dev_run           bool (false); true runs one batch per stage
   trainer.detect_anomaly         bool (false)
@@ -266,14 +306,12 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
   scheduler.patience        plateau: integer >= 0 (10)
   scheduler.T_max           cosine: positive integer (trainer.max_epochs)
   loss.label_smoothing      number in [0,1] (0.0)
-  metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+  metric.monitor            val/acc | val/loss | val/mae | val/rmse | val/dice | val/map | custom val/<key>
                             val/volume_acc | val/volume_auc | val/volume_loss
   metric.mode               max (accuracy) | min (loss, mae, rmse)
   metric.meter.task         inherits task with metric=loss
   metric.meter._partial_    true (required for the device-aware meter factory)
   optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
-  Legacy aliases: model.optimizer.*, model.scheduler.*, model.compile map to
-  optimizer.*, scheduler.*, trainer.compile respectively.
 ```
 
 </details>
@@ -357,9 +395,9 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
   paths.output_dir           runtime output directory; prefer hydra.run.dir
   paths.work_dir             working directory (Hydra runtime cwd)
   extras.ignore_warnings     bool (false)
-  extras.enforce_tags        bool (true)
+  extras.enforce_tags        bool (false)
   extras.print_config        bool (true)
-  data._target_, model._target_, model.net._target_, optimizer._target_,
+  model._target_, model.net._target_, optimizer._target_,
   scheduler._target_, loss._target_, metric.meter._target_, callbacks.<name>._target_,
   logger.<name>._target_     importable Python class or factory; extra keys depend on it
 ```
@@ -422,14 +460,14 @@ export PYTHONHASHSEED=42 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1
 python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.deterministic=true
 ```
 
-Training defaults to `seed=42` (`seed=null` opts out). `data.split_seed` and `data.fold_seed` independently default to 42. `trainer.deterministic=true` enforces deterministic algorithms and disables cuDNN benchmarking; unsupported operations can fail. Set the environment before Python starts. Strict mode is optional and can slow training.
+Training defaults to `seed=42` (`seed=null` opts out). The generator has its own `seed` in `configs/base.yaml`; changing the training seed never reshuffles the CSV. `trainer.deterministic=true` enforces deterministic algorithms and disables cuDNN benchmarking; unsupported operations can fail. Set the environment before Python starts. Strict mode is optional and can slow training.
 
 Use a fresh directory for each run. For each saved run or fold, `run.json` points to the best checkpoint, last checkpoint and `repro/<snapshot_id>.zip`. The native checkpoint's `run` metadata, CSV hyperparameters and SwanLab config share that snapshot ID. Non-debug training captures the working `source/**/*.py`, YAML configs (except `configs/local`), resolved settings, package versions, runtime details and file hashes. Snapshots read files directly from disk at training time, including local edits and new source files. They require neither Git nor GitHub. Treat archives as private: resolved configuration may contain sensitive values.
 
-To replay, replace `YOUR_RUN_ID` (append `/fold_1` for a fold). Use a trusted archive, the same environment and original data. Check `requirements.lock` and `manifest.json` when recreating an environment. The replay uses CSV only and a fresh output directory.
+To replay, replace `YOUR_RUN_ID` and the fold directory. Use a trusted archive, the same environment and original data. Check `requirements.lock` and `manifest.json` when recreating an environment. The replay uses CSV only and a fresh output directory.
 
 ```bash
-run=logs/YOUR_RUN_ID
+run=logs/YOUR_RUN_ID/fold_1
 cat "$run/run.json"
 archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$run/run.json")
 work=$(mktemp -d)
@@ -447,26 +485,26 @@ Training writes `.ckpt` (full state by default). Only a full checkpoint supports
 
 ```bash
 python -m pip install -e ".[onnx]"
-python source/export.py --help
-ckpt=logs/YOUR_RUN_ID/checkpoints/last.ckpt
-python source/export.py "$ckpt" model.pt
-python source/export.py "$ckpt" model.pth
-python source/export.py "$ckpt" model.torchscript
-python source/export.py "$ckpt" model.onnx --shape 1 28 28
+python source/export_onnx.py --help
+ckpt=logs/YOUR_RUN_ID/fold_1/checkpoints/last.ckpt
+python source/export_onnx.py "$ckpt" model.pt
+python source/export_onnx.py "$ckpt" model.pth
+python source/export_onnx.py "$ckpt" model.torchscript
+python source/export_onnx.py "$ckpt" model.onnx --shape 1 28 28
 ```
 
-Use `best_model_path` from `run.json` instead of `last.ckpt` for the best model. Default architecture: MNIST. For changed architectures, run the archived `source/export.py` with `--config resolved.yaml` from the extracted directory and an absolute checkpoint path. `--shape` excludes the batch dimension. Existing outputs are never intentionally overwritten. The installed shortcut is `export_command`.
+Use `best_model_path` from `run.json` instead of `last.ckpt` for the best model. Default architecture: MNIST. For changed architectures, run the archived `source/export_onnx.py` with `--config resolved.yaml` from the extracted directory and an absolute checkpoint path. `--shape` excludes the batch dimension. Existing outputs are never intentionally overwritten. The installed shortcut is `export_command`.
 
 ## Tracking experiments with SwanLab
 
-Install the optional dependency from the repository root. The [default offline configuration](configs/logger/swanlab.yaml) requires no login and does not upload the run:
+Install the optional dependency from the repository root. The [default offline configuration](configs/base.yaml) requires no login and does not upload the run:
 
 ```bash
 python -m pip install -e ".[swanlab]"
 python source/train.py logger=swanlab logger.swanlab.project=mnist logger.swanlab.name=baseline trainer.max_epochs=1
 ```
 
-The run's `swanlog/` directory stores hyperparameters and metrics, by default under `logs/<run_id>/swanlog/`. Only global rank 0 creates a run under DDP. `debug=fdr` disables logging, so use the one-epoch command above to check SwanLab. To upload a new run, log in and explicitly select online mode:
+The run's `swanlog/` directory stores hyperparameters and metrics, by default under `logs/<run_id>/fold_<id>/swanlog/`. Only global rank 0 creates a run under DDP. `debug=fdr` disables logging, so use the one-epoch command above to check SwanLab. To upload a new run, log in and explicitly select online mode:
 
 ```bash
 swanlab login
@@ -494,13 +532,13 @@ print(valid_one_epoch(model, val_loader, criterion, device))
 PY
 ```
 
-By default, both functions return `{"loss": ..., "acc": ...}`. `valid_one_epoch` leaves weights unchanged and also handles the test split. These classification loops expect `(images, targets)` batches and a criterion that returns the mean batch loss.
+By default, both functions return `{"loss": ..., "acc": ...}`. `valid_one_epoch` leaves weights unchanged. These classification loops expect `(images, targets)` batches and a criterion that returns the mean batch loss.
 
-In [train.py](source/train.py), `main()` handles CLI startup and `train(cfg)` runs the epoch loop, validation and early stopping. `with_folds` in [oof.py](source/utils/oof.py) schedules selected folds and aggregates results. All folds in a DDP trial share one process group, but each gets a fresh model and optimizer. The same entry point applies batch limits, precision and timing for both validation and testing. The two epoch functions in [engine.py](source/engine/engine.py) share `_forward_batch` for device transfers, the forward pass, loss and metrics. Only `train_one_epoch` updates the model.
+[train.py](source/train.py) selects folds explicitly in `train(cfg)`. Each `train_split` creates a fresh model and calls `train_one_epoch` and `valid_one_epoch`. [oof.py](source/oof.py) reuses validation and merges predictions.
 
-[builders.py](source/utils/builders.py) sets up the model, data and DDP; [precision.py](source/utils/precision.py) selects the AMP dtype. Batch limits and progress live in [utils.py](source/utils/utils.py), distributed metrics in [metrics.py](source/engine/metrics.py), and save/resume logic in [checkpoint.py](source/engine/checkpoint.py).
+[dataset.py](source/dataset/dataset.py) selects native subsets. [loader.py](source/dataset/loader.py) builds the loaders. [factory.py](source/utils/factory.py) builds the model, callbacks and loggers.
 
-`trainer` is a Hydra config group, not a Python object. CLI overrides such as `trainer=ddp` still work. After `metrics, objects = train(cfg)`, use `objects["folds"][fold]` for multi-fold results. For ordinary or single-fold training, read `objects["optimizer"]`, `objects["scheduler"]`, `objects["epoch"]` (zero-based) and `objects["global_step"]` directly.
+`trainer` is a Hydra config group, not a Python object. CLI overrides such as `trainer=ddp` still work. After `metrics, objects = train(cfg)`, use `objects["folds"][fold]` for multi-fold results. For single-fold training, read `objects["optimizer"]`, `objects["scheduler"]`, `objects["epoch"]` (zero-based) and `objects["global_step"]` directly.
 
 ## Common commands
 
@@ -528,8 +566,8 @@ source .venv/bin/activate
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp_sim debug=fdr
 # Train on two GPUs and save logs
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp logger=csv hydra.run.dir=logs/ddp
-# Evaluate on two GPUs
-torchrun --standalone --nproc-per-node=2 source/train.py train=false trainer=ddp ckpt_path=logs/ddp/checkpoints/last.ckpt
+# Resume one fold on two GPUs
+torchrun --standalone --nproc-per-node=2 source/train.py fold=1 trainer=ddp ckpt_path=logs/ddp/fold_1/checkpoints/last.ckpt trainer.max_epochs=20
 ```
 
 Both `trainer=ddp` and `trainer=ddp_sim` default to `devices: auto`. Set the process count per machine with `--nproc-per-node`. If `torchrun` is not on your path, substitute `python -m torch.distributed.run`. For a single process, run `python source/train.py`. Do not start multiple Hydra controllers for the same job.
@@ -538,12 +576,32 @@ Both `trainer=ddp` and `trainer=ddp_sim` default to `devices: auto`. Set the pro
 
 ## CSV folds and volume review
 
-Pass existing assignments with `data.fold_csv`. Training never re-splits a supplied CSV. The default detects `data/fold.csv` and selects all its folds if `fold` is omitted. Zero, one, sparse numbers, leading zeros and simple string IDs are supported, including unequal sizes. Each row is held out once and used for training in other folds. Keep test images separate. Optional `gen_fold.py` writes `data/fold.csv` from 1 by default (`--start 0` changes numbering) and refuses to overwrite files by default. Without a CSV the legacy MNIST example uses its ordinary split, or writes a zero-based run CSV if a fold is requested.
+Pass existing assignments with `data.fold_csv`. Training never re-splits a supplied CSV. The default detects `data/fold.csv` and selects all its folds if `fold` is omitted. Zero, one, sparse numbers, leading zeros and simple string IDs are supported, including unequal sizes. Each row is held out once and used for training in other folds. Keep test images separate. Optional `gen_fold.py` writes `data/fold.csv` with new folds always numbered from 1. Edit `gen_fold` in `configs/base.yaml` for `num_folds`, `seed`, `strategy`, input and output paths, and `overwrite` (default `false`). `strategy=keep` preserves imported fold IDs.
+
+### Configure fold generation
+
+Edit the `gen_fold` section in [base.yaml](configs/base.yaml), then run `python source/gen_fold.py`. Hydra overrides use `key=value` directly, without a `gen_fold.` prefix. For example, replace `--num-folds 4 --seed 7` with `num_folds=4 seed=7`. The starting fold is fixed at 1.
+
+```yaml
+gen_fold:
+  input: null
+  images: null
+  data_dir: data
+  output: ${data_dir}/fold.csv
+  strategy: auto
+  num_folds: 5
+  seed: 42
+  overwrite: false
+```
+
+Choose `input` for a CSV or `images` for an image directory, not both. Omit both for MNIST. `auto` uses labels for stratification and group or volume IDs to keep related samples together. For continuous targets, choose `kfold` or `group`. Use `overwrite=true` only to replace an existing output; the input CSV is protected.
+
+### Train and review one fold
 
 **Try one fold on CPU.** This example keeps the demo CSV separate from the auto-detected file. Use a fresh run directory each time.
 
 ```bash
-test -f data/mnist_cv/fold.csv || python source/gen_fold.py --num-folds 5 --output data/mnist_cv/fold.csv
+test -f data/mnist_cv/fold.csv || python source/gen_fold.py num_folds=5 output=data/mnist_cv/fold.csv
 mkdir -p logs
 run_dir=$(mktemp -d logs/mnist_demo.XXXXXXXX)
 python source/train.py data.fold_csv=data/mnist_cv/fold.csv fold=1 trainer.accelerator=cpu trainer.max_epochs=1 logger=csv oof=true hydra.run.dir=$run_dir
@@ -559,10 +617,10 @@ python source/train.py data.fold_csv=data/custom.csv data.columns.filepath=image
 
 # Optional generation: choose one source and a fresh destination
 python source/gen_fold.py --help
-python source/gen_fold.py --num-folds 5
-python source/gen_fold.py --images data/classes --output data/classes.csv
-python source/gen_fold.py --input images.csv --strategy group --num-folds 4 --output data/groups.csv
-python source/gen_fold.py --input existing.csv --strategy keep --column fold=cv --column filepath=image --output data/imported.csv
+python source/gen_fold.py num_folds=5
+python source/gen_fold.py images=data/classes output=data/classes.csv
+python source/gen_fold.py input=images.csv strategy=group num_folds=4 output=data/groups.csv
+python source/gen_fold.py input=existing.csv strategy=keep columns.fold=cv columns.filepath=image output=data/imported.csv
 ```
 
 For ordinary images provide `filepath,fold,target`; paths are relative to the CSV and can serve as IDs when `sample_id` is omitted. Built-in MNIST needs only `sample_id,fold`. Example slice schema:
@@ -595,7 +653,7 @@ python source/analyze.py mode=segmentation level=volume manifest=data/masks.csv 
 
 Native 3D uses one `sample_id,filepath,fold,target` row per `[D,H,W]` NPY or optional NIfTI volume. The example resizes to 28³; null preserves native shape and requires equal shapes per batch. 2.5D takes previous/current/next slices in one volume and repeats boundaries. FiftyOne filters preview images. Open `index.html` in the report directory. The `viewer` column in `samples.csv` links to local scrollable HTML with central orthogonal sections and per-slice probability curves when available. Previews are not for measurement.
 
-Segmentation review uses existing discrete `mask_path,prediction_path` masks, not a segmentation training network. Select `mask_class` for multiclass masks. Use aligned native grids and contiguous slice IDs for reconstruction or supply 3D masks. HD95 pools bidirectional surface distances; Surface Dice counts boundary voxels without area weighting. `spacing` uses D,H,W or H,W order; by default NIfTI uses voxel sizes and other files use unit spacing. Two empty masks score Dice 1 and HD95 0. One empty mask yields undefined HD95 and is counted separately.
+Segmentation review uses discrete `mask_path,prediction_path` masks from OOF or an external model. Select `mask_class` for multiclass masks. Use aligned native grids and contiguous slice IDs for reconstruction or supply 3D masks. HD95 pools bidirectional surface distances; Surface Dice counts boundary voxels without area weighting. `spacing` uses D,H,W or H,W order; by default NIfTI uses voxel sizes and other files use unit spacing. Two empty masks score Dice 1 and HD95 0. One empty mask yields undefined HD95 and is counted separately.
 
 ### Training commands
 
@@ -618,19 +676,19 @@ CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true oof=true 
 # Two GPUs working together on each fold (DDP)
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp fold=all oof=true seed=42
 
-# Evaluate one fold
-python source/train.py train=false fold=1 ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt
+# Review one fold
+python source/analyze.py mode=errors cv_dir=logs/cv/fold_1 launch=false
 ```
 
-`fold=1,3` is shorthand for `'data.folds=[1,3]'`. No quotes, brackets or `-m` are needed. `fold=all` reads the IDs from the CSV. Folds run sequentially by default, on CPU unless you select `trainer=gpu`.
+Use `fold=1,3` without quotes, brackets or `-m`. `fold=all` selects every CSV fold. Training is sequential on CPU by default.
 
 The terminal shows one live progress bar and keeps one summary per epoch. Add `callbacks.rich_progress_bar.live=false` to keep only the summaries. Displayed epochs start at 1; CSV epochs and checkpoint filenames still start at 0.
 
 `parallel=true` uses visible CUDA GPUs automatically. Each GPU trains one independent fold at a time and picks up another when free. With one GPU the folds run sequentially. Each fold uses the full `data.batch_size` and has its own model, optimizer, logs and checkpoints under `fold_<id>/`. Do not combine this mode with `torchrun` or `trainer=ddp`: DDP trains the same fold across all GPUs.
 
-Legacy `data.fold=2` writes directly to the run directory. Do not combine it with `fold` or `data.folds`. Resume one fold at a time with matching split settings. Fold training defaults to `oof=true` and skips the separate test set. `oof=false` skips the extra full-fold pass and OOF/CV files, not epoch validation. To evaluate a fold checkpoint on the independent test set, run `train=false fold=1 ckpt_path=...` with the matching fold. Training without folds still tests by default.
+For a fixed train/validation split, label rows `train` and `valid` in the fold column and run `fold=valid` only. Resume one fold at a time using its original CSV.
 
-[OOF](source/utils/oof.py) runs the selected checkpoint (final weights if none was saved) on the entire held-out fold on rank zero, except in `fast_dev_run`. The combined `oof.csv` contains original training IDs, folds, targets, predictions and class probabilities. `cv_results.csv` lists fold accuracies and checkpoint paths. `cv_summary.json` reports mean and population standard deviation across folds, pooled sample accuracy and coverage. Partial runs have `complete: false`. Use a new output directory for each experiment.
+[OOF](source/oof.py) runs the selected checkpoint (final weights if none was saved) on the entire held-out fold on rank zero, except in `fast_dev_run`. The combined `oof.csv` contains original training IDs, folds, targets, predictions and class probabilities. `cv_results.csv` lists fold accuracies and checkpoint paths. `cv_summary.json` reports mean and population standard deviation across folds, pooled sample accuracy and coverage. Partial runs have `complete: false`. Use a new output directory for each experiment.
 
 ## FiftyOne sample review
 
@@ -646,7 +704,7 @@ python source/analyze.py mode=mistakes cv_dir=logs/cv
 python source/analyze.py mode=hardness cv_dir=logs/cv
 python source/analyze.py mode=compare runs=logs/a,logs/b
 python source/analyze.py mode=duplicates
-python source/analyze.py mode=leakage data.num_folds=5 data.fold_seed=42
+python source/analyze.py mode=leakage data.fold_csv=data/fold.csv launch=false
 python source/analyze.py mode=leakage manifest=images.csv launch=false
 python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt similarity=0.995
 python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt method=umap
@@ -664,7 +722,7 @@ sample_id,filepath,target,fold,group_id
 1,images/b.png,0,1,subject_02
 ```
 
-- `duplicates` checks exact RGB pixels. `leakage` checks cross-fold pixel and group matches. For MNIST, specify the **same** fold count and seed as training. Optional `similarity` adds nearest cosine matches from a single checkpoint (quadratic time); inspect candidates manually.
+- `duplicates` checks exact RGB pixels. `leakage` checks cross-fold pixel and group matches. Use the frozen CSV from the training run. Optional `similarity` adds nearest cosine matches from a single checkpoint (quadratic time); inspect candidates manually.
 - `embeddings` saves aligned IDs, vectors and 2D coordinates in `features.npz`. Choose `method=pca`, `tsne` or `umap`. The [feature adapter](source/analysis/embeddings.py) uses `CSVImages` and the input to the final linear layer. Adapt it and use matching model settings for other architectures.
 
 ## Adapting to a new task
@@ -673,14 +731,14 @@ The model handles the forward pass only. Replace `source/dataset/`, `source/mode
 
 | File | Responsibility | Configuration |
 |---|---|---|
-| [optimizer.py](source/engine/optimizer.py) | Trainable parameters, parameter groups and optimizer | `configs/optimizer/` |
+| [optimizer.py](source/engine/optimizer.py) | Trainable parameters, parameter groups and optimizer | `groups.optimizer` |
 | [manifest.py](source/dataset/components/manifest.py) | Read sample IDs, fold assignments and group metadata | `data.columns` |
 | [images.py](source/dataset/components/images.py) | Load 2D, 2.5D and 3D inputs | `data.input_type`, `data.image_size` |
 | [aggregation.py](source/engine/aggregation.py) | Pool classification probabilities by volume | `aggregation`, `top_k` |
-| [scheduler.py](source/engine/scheduler.py) | Learning-rate policy and stepping | `configs/scheduler/` |
-| [loss.py](source/engine/loss.py) | Build the loss on the target device | `configs/loss/` |
-| [metrics.py](source/engine/metrics.py) | Accumulate metrics from model outputs and targets, optionally across ranks | `configs/metric/` |
-| [engine.py](source/engine/engine.py) | Batch handling, training, validation and prediction conversion | `configs/trainer/` |
+| [scheduler.py](source/engine/scheduler.py) | Learning-rate policy and stepping | `groups.scheduler` |
+| [loss.py](source/engine/loss.py) | Build the loss on the target device | `groups.loss` |
+| [metrics.py](source/engine/metrics.py) | Accumulate metrics from model outputs and targets, optionally across ranks | `groups.metric` |
+| [engine.py](source/engine/engine.py) | Batch handling, training, validation and prediction conversion | `groups.trainer` |
 
 `metric=accuracy` maximizes `val/acc` by default. `metric=loss` minimizes `val/loss`. Best scores, default early stopping, checkpoint selection and CV summaries follow `metric.monitor` and `metric.mode`. CSV columns expand automatically. `scheduler=plateau` independently tracks `scheduler.monitor` (default `val/loss`). Use `~scheduler` to disable scheduling.
 
@@ -689,9 +747,9 @@ python source/train.py optimizer=adamw optimizer.lr=0.0003 scheduler=cosine metr
 python source/train.py fold=1,3 oof=true metric=loss logger=csv seed=42
 ```
 
-On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., return_predictions=True, sync_dist=False)` directly to get scores, predictions and targets. It processes the full unsharded fold regardless of validation batch limits. `fast_dev_run` skips OOF. Normal validation and testing return scores only. Custom meters implement `update(loss, logits, targets)` and `compute(sync_dist=True)`; do not run collectives when `sync_dist=False`. `cv/mean` averages fold scores, not pooled nonlinear metrics such as AUC.
+On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., sync_dist=False)` directly; segmentation streams masks per batch. It processes the full unsharded fold regardless of validation batch limits. `fast_dev_run` skips OOF. Normal validation returns scores only. Custom meters implement `update(loss, logits, targets)` and `compute(sync_dist=True)`; do not run collectives when `sync_dist=False`. `cv/mean` averages fold scores, not pooled nonlinear metrics such as AUC.
 
-`predict_one_epoch` and OOF share `predictions_from_logits`. Classification uses softmax, scalar regression uses raw values. FiftyOne error analysis expects classification probabilities.
+`predict_one_epoch` and OOF share the task adapters. Classification uses softmax, scalar regression uses raw values. FiftyOne error analysis expects classification probabilities.
 
 ## Single-model and ensemble inference
 
@@ -716,19 +774,19 @@ python source/inference.py 'ckpt_paths=[logs/cv/fold_1/checkpoints/last.ckpt,log
 python source/inference.py cv_dir=logs/volumes model=volume input_csv=data/unseen.csv output_file=logs/volumes/predictions.csv
 ```
 
-## Checkpoints, resuming, and testing
+## Checkpoints and resume
 
-`train=false` requires `ckpt_path` and computes test metrics without building an optimizer. Use `inference.py` to export class probabilities.
+For v0.7.0 CSV checkpoints, select the original fold and frozen CSV. For runs predating CSVs, replay the archived source and configuration instead of guessing a split. Use `inference.py` for prediction.
 
-Training outputs go to `logs/<run_id>/`. By default, `checkpoints/` stores every completed epoch. `best.json` beside `best.ckpt` records the zero-based `epoch`, displayed `epoch_number`, step, fold, monitor, score, validation loss and metrics from that check. Ties keep the earlier winner. `best.ckpt` tracks validation improvements, including mid-epoch checks (weights only). `last.ckpt` records each epoch end, even without validation. Use it for resume. `save_weights_only=true` disables full resume. Periodic archives use zero-based names, e.g. `epoch_004.ckpt` after five epochs. `keep_last_n` limits archives, not ranked checkpoints. Use a fresh directory for each run. `output_policy=overwrite` permits replacing artifacts; it does not clear stale files.
+Training outputs go to `logs/<run_id>/fold_<id>/`. By default, `checkpoints/` stores every completed epoch. `best.json` beside `best.ckpt` records the zero-based `epoch`, displayed `epoch_number`, step, fold, monitor, score, validation loss and metrics from that check. Ties keep the earlier winner. `best.ckpt` tracks validation improvements, including mid-epoch checks (weights only). `last.ckpt` records each epoch end, even without validation. Use it for resume. `save_weights_only=true` disables full resume. Periodic archives use zero-based names, e.g. `epoch_004.ckpt` after five epochs. `keep_last_n` limits archives, not ranked checkpoints. Use a fresh directory for each run. `output_policy=overwrite` permits replacing artifacts; it does not clear stale files.
 
 ```bash
-python source/train.py trainer.max_epochs=1 hydra.run.dir=logs/example
-python source/train.py train=false ckpt_path=logs/example/checkpoints/last.ckpt
-python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt trainer.max_epochs=3
+python source/train.py fold=1 trainer.max_epochs=1 hydra.run.dir=logs/example
+python source/inference.py cv_dir=logs/example/fold_1
+python source/train.py fold=1 data.fold_csv=logs/example/fold.csv ckpt_path=logs/example/fold_1/checkpoints/last.ckpt trainer.max_epochs=3
 ```
 
-`max_epochs` sets the target total, not the number of additional epochs. Use the same network configuration for evaluation and resuming. A full native checkpoint includes the model, optimizer, scheduler, gradient scaler, epoch, global step, early stopping state, best scores, data module state, and main process random states. Training resumes at epoch boundaries only.
+`max_epochs` sets the target total, not the number of additional epochs. Use the same network configuration for evaluation and resuming. A full native checkpoint includes the model, optimizer, scheduler, gradient scaler, epoch, global step, early stopping state, best scores, CSV split metadata, and main process random states. Training resumes at epoch boundaries only.
 
 Older checkpoints may work for evaluation if `weights_only=True` can load them and the `state_dict` keys match. Resuming directly from a full legacy framework snapshot is not guaranteed. Never disable safe loading for untrusted files.
 
@@ -738,17 +796,17 @@ Older checkpoints may work for evaluation if `weights_only=True` can load them a
 
 | Upstream feature | Local implementation |
 | --- | --- |
-| `train` / `train=false`, device placement, optimization, precision, gradient clipping | [train.py](source/train.py) and the epoch functions in [engine.py](source/engine/engine.py) |
-| `LightningModule`, training, validation, test steps, optimizers | `MNISTModule(nn.Module)` in [model.py](source/models/model.py). The forward pass returns logits; the epoch functions compute loss and accuracy. |
-| `LightningDataModule`, `save_hyperparameters` | [dataset.py](source/dataset/dataset.py) uses a plain Python class with explicit parameters, `prepare_data/setup/teardown`, and three data loaders. |
+| `train`, device placement, optimization, precision, gradient clipping | [train.py](source/train.py) and the epoch functions in [engine.py](source/engine/engine.py) |
+| `LightningModule`, training, validation, optimizers | `MNISTModule(nn.Module)` in [model.py](source/models/model.py). The forward pass returns logits; the epoch functions compute loss and accuracy. |
+| `LightningDataModule` | [dataset.py](source/dataset/dataset.py) + [loader.py](source/dataset/loader.py): `Subset` / `DataLoader` |
 | `self.log`, `MeanMetric`, `Accuracy`, `MaxMetric` | `ClassificationMetrics` sums sample-weighted totals across processes before division and exposes `metrics` and `val/acc_best`. |
 | `ModelCheckpoint`, `EarlyStopping`, Rich summaries and progress | [callbacks.py](source/engine/callbacks.py) counts validation checks for early stopping and checks top-k scores at validation time. |
-| Logging and hyperparameters | [loggers.py](source/engine/loggers.py) and [logging_utils.py](source/utils/logging_utils.py). The entry points close loggers via `ExitStack`. |
-| `seed_everything`, DDP, rank-zero logging | [seed.py](source/utils/seed.py), [distributed.py](source/engine/distributed.py) and [pylogger.py](source/utils/pylogger.py) |
+| Logging and hyperparameters | [loggers.py](source/engine/loggers.py) and [logging.py](source/utils/logging.py). The entry points close loggers via `ExitStack`. |
+| `seed_everything`, DDP, rank-zero logging | [seed.py](source/utils/seed.py), [distributed.py](source/engine/distributed.py) and [logging.py](source/utils/logging.py) |
 
-The [network component](source/models/components/simple_dense_net.py) defines the layers. [model.py](source/models/model.py) defines only the model architecture. The [data component](source/dataset/components/transforms.py) handles image preprocessing, while the data module downloads, splits, and loads the dataset.
+The [network component](source/models/components/simple_dense_net.py) defines the layers. [model.py](source/models/model.py) defines only the model architecture. The [data component](source/dataset/components/transforms.py) handles image preprocessing, while native loaders use the saved CSV assignments.
 
-This template implements the features used by the example, not a full compatibility layer. For a new task, update `source/dataset` and `source/models`, then adjust `configs/data` and `configs/model`. Each `_target_` points to an importable local class or PyTorch object.
+This template implements the features used by the example, not a full compatibility layer. For a new task, update `source/dataset` and `source/models`, then adjust `groups.data` and `groups.model`. Each `_target_` points to an importable local class or PyTorch object.
 
 ## Verification
 
@@ -759,7 +817,7 @@ ruff check .
 ruff format --check .
 ```
 
-Tests cover data splits, consistency between training and checkpoint-only testing, resumed versus uninterrupted training, early stopping, top-k checkpoints, logging, two-process CPU training, and Hydra/Optuna sweeps. GPU, TensorBoard, and W&B tests run when their requirements are available.
+Tests cover data splits, consistency between saved weights and OOF predictions, resumed versus uninterrupted training, early stopping, top-k checkpoints, logging, two-process CPU training, and Hydra/Optuna sweeps. GPU, TensorBoard, and W&B tests run when their requirements are available.
 
 Migration references: [API index](https://lightning.ai/docs/pytorch/stable/optional-api/api), [Trainer](https://lightning.ai/docs/pytorch/stable/common/trainer.html), [Model](https://lightning.ai/docs/pytorch/stable/common/lightning_module.html), [Data](https://lightning.ai/docs/pytorch/stable/data/datamodule.html), [Checkpointing](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.ModelCheckpoint.html), [Early stopping](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.EarlyStopping.html), [Logging](https://lightning.ai/docs/pytorch/stable/extensions/logging.html).
 
@@ -772,7 +830,7 @@ If you use this native PyTorch template in your research, please cite the versio
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.7.0},
+  version = {0.8.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

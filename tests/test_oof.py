@@ -12,8 +12,8 @@ from PIL import Image
 
 from source.dataset.components.folds import selected_folds
 from source.inference import inference
+from source.oof import merge_oof
 from source.train import train
-from source.utils.oof import merge_oof
 
 
 def rows(path):
@@ -23,7 +23,7 @@ def rows(path):
 
 def configure(cfg, tiny_mnist, folds):
     HydraConfig().set_config(cfg)
-    cfg.data.folds = folds
+    cfg.fold = folds
     cfg.data.data_dir = str(tiny_mnist)
     cfg.data.batch_size = 8
     cfg.trainer.limit_train_batches = 1.0
@@ -35,9 +35,9 @@ def test_fold_selection_and_oof(cfg_train, tiny_mnist, tmp_path, folds):
     configure(cfg_train, tiny_mnist, folds)
     metrics, objects = train(cfg_train)
     assert not any(key.startswith("test/") for key in metrics)
-    assert cfg_train.data.fold is None
+    assert list(cfg_train.fold) == folds
     if len(folds) == 1:
-        assert objects["cfg"].data.fold == folds[0]
+        assert objects["cfg"].fold == folds[0]
     else:
         assert list(objects["folds"]) == folds
     merged = rows(tmp_path / "oof.csv")
@@ -62,7 +62,7 @@ def test_fold_selection_and_oof(cfg_train, tiny_mnist, tmp_path, folds):
     with broken.open("a") as file:
         file.write(broken.read_text().splitlines()[1] + "\n")
     with pytest.raises(ValueError, match="duplicate"):
-        merge_oof({folds[0]: broken}, tmp_path, pool_size=32, num_folds=5)
+        merge_oof({folds[0]: broken}, tmp_path)
 
 
 def test_single_and_ensemble_images(cfg_train, tiny_mnist, tmp_path):
@@ -109,9 +109,9 @@ def test_single_and_ensemble_images(cfg_train, tiny_mnist, tmp_path):
         inference(cfg)
 
 
-@pytest.mark.parametrize("folds", [[], [0, 0], [-1], [5], [False], 1])
+@pytest.mark.parametrize("folds", [[], [0, 0], [-1], [5], [False], None])
 def test_bad_folds(cfg_train, folds):
-    cfg_train.data.folds = folds
+    cfg_train.fold = folds
     with pytest.raises(ValueError):
         selected_folds(cfg_train)
 
@@ -119,17 +119,16 @@ def test_bad_folds(cfg_train, folds):
 def test_fold_shorthand(cfg_train):
     from source.dataset.components.folds import fold_overrides
 
-    assert fold_overrides(["fold=2"]) == ["data.folds=[2]"]
-    assert fold_overrides(["fold=0,3", "seed=42"]) == ["data.folds=[0,3]", "seed=42"]
-    assert fold_overrides(["fold=all"]) == ["data.folds=all"]
+    assert fold_overrides(["fold=2"]) == ["fold=[2]"]
+    assert fold_overrides(["fold=0,3", "seed=42"]) == ["fold=[0,3]", "seed=42"]
+    assert fold_overrides(["fold=all"]) == ["fold=all"]
     assert fold_overrides(["-m", "seed=1,2"]) == ["-m", "seed=1,2"]
     with pytest.raises(ValueError):
         fold_overrides(["fold=0,3", "data.folds=[0]"])
     with pytest.raises(ValueError):
         fold_overrides(["fold=0,,2"])
-    cfg_train.data.folds = "all"
-    cfg_train.data.num_folds = 3
-    assert selected_folds(cfg_train) == [0, 1, 2]
+    cfg_train.fold = "all"
+    assert selected_folds(cfg_train) == [0, 1, 2, 3, 4]
 
 
 def test_gpu_selection(cfg_train, monkeypatch):
@@ -153,7 +152,9 @@ def test_parallel_fold_pool(cfg_train, tiny_mnist, tmp_path, monkeypatch):
     from source.utils import parallel
 
     configure(cfg_train, tiny_mnist, [2, 0, 1])
-    cfg_train.data.num_folds = 3
+    (tiny_mnist / "fold.csv").write_text(
+        "sample_id,fold\n" + "".join(f"{i},{i % 3}\n" for i in range(32))
+    )
     cfg_train.parallel = True
     monkeypatch.setattr(parallel, "fold_devices", lambda *_: ["0", "1"])
     spawn = parallel.parallel_folds
@@ -218,8 +219,8 @@ def test_fold_without_oof(cfg_train, tiny_mnist, tmp_path):
 
 
 def test_oof_requires_folds(cfg_train):
-    cfg_train.oof = True
-    with pytest.raises(ValueError, match="requires fold training"):
+    cfg_train.data.fold_csv = None
+    with pytest.raises(FileNotFoundError, match="gen_fold"):
         train(cfg_train)
 
 
@@ -233,8 +234,7 @@ def test_scalar_regression_oof_and_inference(tiny_mnist, tmp_path):
             return_hydra_config=True,
             overrides=[
                 *opts,
-                "data.folds=all",
-                "data.num_folds=2",
+                "fold=all",
                 "data.batch_size=8",
                 "trainer.max_epochs=1",
             ],
@@ -339,7 +339,7 @@ def test_fold_csv_generation_and_protection(tmp_path):
     from source.gen_fold import generate
 
     samples = {i: {"sample_id": i, "target": i % 2, "group_id": str(i // 2)} for i in range(24)}
-    generate(samples, 3, 1, 42, "auto")
+    generate(samples, 3, 42, "auto")
     path = tmp_path / "fold.csv"
     write_rows(samples, path)
     saved = read_rows(path)
@@ -347,7 +347,7 @@ def test_fold_csv_generation_and_protection(tmp_path):
     with pytest.raises(FileExistsError):
         write_rows(samples, path)
     with pytest.raises(ValueError, match="already"):
-        generate(saved, 2, 1, 0, "auto")
+        generate(saved, 2, 0, "auto")
     saved[0]["fold"] = "different"
     with pytest.raises(ValueError, match="leakage"):
         check_groups(saved)
@@ -411,3 +411,100 @@ def test_volume_segmentation_reconstruction(tmp_path):
     csv_path.write_text(csv_path.read_text().replace("s1,4,v,1", "s1,4,v,5"))
     with pytest.raises(ValueError, match="missing slices"):
         analyze(review)
+
+
+@pytest.mark.parametrize("task", ["segmentation", "detection"])
+def test_spatial_folds_and_inference(tmp_path, task):
+    from hydra import compose, initialize
+
+    from source.dataset.dataset import build_datasets
+
+    manifest = tmp_path / "fold.csv"
+    with manifest.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["sample_id", "filepath", "fold", "mask_path", "boxes", "labels"])
+        for i in range(4):
+            size = (64 + i, 64)
+            image = Image.new("RGB", size)
+            mask = Image.new("L", size)
+            image.paste("white", (0, 0, 16, 16))
+            mask.paste(1, (0, 0, 16, 16))
+            image.save(tmp_path / f"{i}.png")
+            mask.save(tmp_path / f"m{i}.png")
+            writer.writerow(
+                [
+                    i,
+                    f"{i}.png",
+                    i % 2,
+                    f"m{i}.png",
+                    "[[0,0,16,16]]" if i < 2 else "[]",
+                    "[1]" if i < 2 else "[]",
+                ]
+            )
+    root = tmp_path / "run"
+    with initialize(version_base="1.3", config_path="../configs"):
+        cfg = compose(
+            config_name="train",
+            return_hydra_config=True,
+            overrides=[
+                f"task={task}",
+                "trainer=cpu",
+                "epochs=1",
+                "batch_size=2",
+                "fold=1",
+                "data.image_size=64",
+                "transforms.horizontal_flip=1",
+                f"data.fold_csv={manifest}",
+                f"paths.output_dir={root}",
+                "extras.print_config=false",
+                "callbacks.model_summary.max_depth=0",
+            ],
+        )
+        pred = compose(
+            config_name="inference",
+            overrides=[
+                f"task={task}",
+                "trainer=cpu",
+                f"input_csv={manifest}",
+                f"cv_dir={root}",
+                f"output_file={tmp_path}/pred.csv",
+            ],
+        )
+    HydraConfig().set_config(cfg)
+    split = build_datasets(cfg.data, 1)
+    image, target = split.train[0]
+    assert image[0, 0, -1].item() == pytest.approx(1)
+    assert split.valid[0][0][0, 0, 0].item() == pytest.approx(1)
+    if task == "segmentation":
+        assert target[0, -1] == 1 and target[0, 0] == 0
+        before = split.fingerprint()
+        Image.new("L", (66, 64)).save(tmp_path / "m2.png")
+        assert split.fingerprint() != before
+    else:
+        assert target["boxes"].tolist() == [[48, 0, 64, 16]]
+        assert split.train[1][1]["boxes"].shape == (0, 4)
+    train(cfg)
+    held = rows(root / "oof.csv")
+    assert [row["sample_id"] for row in held] == ["1", "3"]
+    assert len(inference(pred)) == 4
+    for row in held + rows(tmp_path / "pred.csv"):
+        if task == "segmentation":
+            with Image.open(row["prediction_path"]) as mask:
+                assert mask.size == (64 + int(row["sample_id"]), 64)
+        else:
+            assert len(json.loads(row["pred_boxes"])) == len(json.loads(row["pred_scores"]))
+
+
+def test_spatial_metrics_and_box_contract():
+    from source.dataset.components.spatial import boxes
+    from source.engine.metrics import SegmentationMetrics, coco_scores
+
+    truth = {"boxes": [[0, 0, 8, 9]], "labels": [1]}
+    scores = coco_scores([({**truth, "scores": [1.0]}, truth)])
+    assert scores == pytest.approx({"map": 1.0, "map50": 1.0})
+    with pytest.raises(ValueError, match="out-of-bounds"):
+        boxes({"boxes": "[[0,0,8,9]]", "labels": "[1]"}, (8, 8), 2)
+    meter = SegmentationMetrics("cpu")
+    y = torch.tensor([[[0, 1], [1, 1]]])
+    meter.update(torch.tensor(0.0), torch.nn.functional.one_hot(y, 2).movedim(-1, 1), y)
+    assert meter.compute() == {"loss": 0.0, "dice": 1.0, "iou": 1.0}

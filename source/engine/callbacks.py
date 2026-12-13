@@ -15,7 +15,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, T
 from rich.table import Table
 from rich.text import Text
 
-from source.utils.rich_utils import print_report
+from source.utils.console import print_report
 
 log = logging.getLogger(__name__)
 
@@ -321,12 +321,9 @@ class RichProgressBar:
         if not self.animate or self.active:
             yield from batches
             return
-        icon, stage = {"train": ("🚀", "Train"), "val": ("🔍", "Valid"), "test": ("🧪", "Test")}[
-            label
-        ]
+        icon, stage = {"train": ("🚀", "Train"), "val": ("🔍", "Valid")}[label]
         title = Text.assemble(f"{icon} ", self.prefix, (stage, "bold"))
-        if label != "test":
-            title.append(" ").append(self.epoch_label)
+        title.append(" ").append(self.epoch_label)
         self.active = True
         try:
             with Progress(

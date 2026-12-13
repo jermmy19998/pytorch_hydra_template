@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import io
+import json
 import os
 import re
 from pathlib import Path
@@ -115,10 +116,39 @@ def resolve_csv(data):
 
 def training_rows(data):
     path = resolve_csv(data)
-    if path is None:
-        return None
+    if path is None or not path.is_file():
+        raise FileNotFoundError(
+            f"Missing fold CSV: {path or data.get('data_dir')}. Set data.fold_csv=PATH or run python source/gen_fold.py first."
+        )
     rows = read_rows(path, data.get("columns"), root=data.get("image_root"))
     check_groups(rows)
     if len({r["fold"] for r in rows.values()}) < 2:
         raise ValueError("Training requires at least two distinct folds")
     return rows
+
+
+def freeze_manifest(cfg, rows, folds, root):
+    """Record the same canonical assignments and evaluation policy for all fold jobs."""
+    folders = [root, *(root / f"fold_{fold}" for fold in folds)]
+    original = resolve_csv(cfg.data).resolve()
+    if any(original == (folder / "fold.csv").resolve() for folder in folders):
+        raise ValueError("Choose a run directory separate from the input CSV")
+    size = cfg.data.image_size
+    from omegaconf import OmegaConf
+
+    settings = {
+        "task": cfg.task,
+        "num_classes": cfg.data.num_classes,
+        "transforms": OmegaConf.to_container(cfg.data.transforms, resolve=True),
+        "aggregation": cfg.aggregation,
+        "top_k": cfg.top_k,
+        "fold_sha256": digest(rows),
+        "input_type": cfg.data.input_type,
+        "image_size": list(size) if hasattr(size, "__iter__") else size,
+    }
+    write_rows(rows, root / "fold.csv", overwrite=True)
+    for folder in folders:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "evaluation.json").write_text(
+            json.dumps(settings, indent=2) + "\n", encoding="utf-8"
+        )

@@ -7,24 +7,15 @@ from torch import distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
-from .metrics import ClassificationMetrics, RegressionMetrics
+from .tasks import TASKS
 
 
-def _forward_batch(model, batch, criterion, device, amp_dtype, metrics, task):
-    """Keep preprocessing, loss and metric computation identical across splits."""
-    images, targets = batch
-    images = images.to(device, non_blocking=True)
-    targets = targets.to(device, non_blocking=True)
+def _forward_batch(model, batch, criterion, device, amp_dtype, metrics, adapter):
+    images, targets = adapter.prepare(batch, device)
     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        logits = model(images)
-        if task == "regression":
-            logits = predictions_from_logits(logits, task)
-            targets = targets.float().reshape(-1)
-            if logits.shape != targets.shape:
-                raise ValueError("Expected one regression target per sample")
-        loss = criterion(logits, targets)
-    metrics.update(loss, logits, targets)
-    return loss, logits, targets
+        loss, outputs = adapter.step(model, images, targets, criterion)
+    metrics.update(loss, outputs, targets)
+    return loss, outputs, targets
 
 
 def _microbatches(loader, accumulation):
@@ -70,9 +61,8 @@ def train_one_epoch(
         raise ValueError("accumulate_grad_batches must be a positive integer")
     model.train()
     device = torch.device(device)
-    metrics = (meter or (RegressionMetrics if task == "regression" else ClassificationMetrics))(
-        device
-    )
+    adapter = TASKS[task]
+    metrics = (meter or adapter.meter)(device)
     if scaler is None:
         scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
     samples = 0
@@ -85,7 +75,9 @@ def train_one_epoch(
         samples += size
         defer = not update and isinstance(model, DistributedDataParallel)
         with model.no_sync() if defer else nullcontext():
-            loss, _, _ = _forward_batch(model, batch, criterion, device, amp_dtype, metrics, task)
+            loss, _, _ = _forward_batch(
+                model, batch, criterion, device, amp_dtype, metrics, adapter
+            )
             if check_finite:
                 ok = torch.isfinite(loss.detach())
                 finite = ok if finite is None else finite & ok
@@ -131,13 +123,7 @@ def train_one_epoch(
 
 def predictions_from_logits(logits, task="classification"):
     """Shared output conversion for validation, OOF and inference."""
-    if task == "regression":
-        if logits.ndim == 1 or (logits.ndim == 2 and logits.shape[1] == 1):
-            return logits.float().reshape(-1)
-        raise ValueError("Regression requires a scalar output per sample")
-    if task != "classification":
-        raise ValueError("Expected classification or regression")
-    return logits.float().softmax(dim=1)
+    return TASKS[task].predict(logits)
 
 
 @torch.inference_mode()
@@ -151,14 +137,14 @@ def valid_one_epoch(
     meter=None,
     task="classification",
     return_predictions=False,
+    on_outputs=None,
     sync_dist=True,
 ):
     """Return scores, optionally with local predictions and targets in loader order."""
     model.eval()
     device = torch.device(device)
-    metrics = (meter or (RegressionMetrics if task == "regression" else ClassificationMetrics))(
-        device
-    )
+    adapter = TASKS[task]
+    metrics = (meter or adapter.meter)(device)
     # Rank-zero OOF uses the full dataset without any distributed collectives.
     if isinstance(model, DistributedDataParallel):
         model = model.module
@@ -169,17 +155,19 @@ def valid_one_epoch(
     predictions, labels = [], []
     for batch in loader:
         _, logits, targets = _forward_batch(
-            model, batch, criterion, device, amp_dtype, metrics, task
+            model, batch, criterion, device, amp_dtype, metrics, adapter
         )
+        if on_outputs is not None:
+            on_outputs(logits)
         if return_predictions:
-            predictions.append(predictions_from_logits(logits, task).cpu())
-            labels.append(targets.cpu())
+            predictions.append(adapter.cpu(adapter.predict(logits)))
+            labels.append(adapter.cpu(targets))
 
     scores = metrics.compute(sync_dist=sync_dist)
     if return_predictions:
         if not predictions:
             return scores, torch.empty(0), torch.empty(0)
-        return scores, torch.cat(predictions), torch.cat(labels)
+        return scores, adapter.combine(predictions), adapter.combine(labels)
     return scores
 
 
@@ -188,10 +176,11 @@ def predict_one_epoch(model, loader, device, *, amp_dtype=None, task="classifica
     """Predict without requiring labels or a loss function."""
     model.eval()
     device = torch.device(device)
+    adapter = TASKS[task]
     outputs = []
     for batch in loader:
-        inputs = batch if torch.is_tensor(batch) else batch[0]
+        inputs = adapter.inputs(batch, device)
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-            logits = model(inputs.to(device, non_blocking=True))
-        outputs.append(predictions_from_logits(logits, task).cpu())
-    return torch.cat(outputs)
+            logits = adapter.forward(model, inputs)
+        outputs.append(adapter.cpu(adapter.predict(logits)))
+    return adapter.combine(outputs)

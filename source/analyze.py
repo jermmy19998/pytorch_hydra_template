@@ -17,6 +17,7 @@ else:
 
 from source.analysis.records import image_records, mark_duplicates, mnist_records, read_oof
 from source.analysis.volumes import load_table, render, review_index, volume_review
+from source.config import CONFIG_DIR
 from source.dataset.components.manifest import fold_id, sort_key
 from source.engine.aggregation import volume_metrics
 
@@ -214,7 +215,7 @@ def analyze(cfg):
     return summary
 
 
-@hydra.main(version_base="1.3", config_path="../configs", config_name="analyze.yaml")
+@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="analyze.yaml")
 def _main(cfg):
     analyze(cfg)
 

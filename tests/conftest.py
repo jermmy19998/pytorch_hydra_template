@@ -8,6 +8,8 @@ from hydra import compose, initialize
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig, open_dict
 
+import source.config  # noqa: F401
+
 
 @pytest.fixture(scope="package")
 def cfg_train_global() -> DictConfig:
@@ -25,7 +27,6 @@ def cfg_train_global() -> DictConfig:
             cfg.seed = 0
             cfg.trainer.limit_train_batches = 0.01
             cfg.trainer.limit_val_batches = 0.1
-            cfg.trainer.limit_test_batches = 0.1
             cfg.trainer.accelerator = "cpu"
             cfg.trainer.devices = 1
             cfg.data.num_workers = 0
@@ -38,7 +39,7 @@ def cfg_train_global() -> DictConfig:
 
 
 @pytest.fixture(scope="function")
-def cfg_train(cfg_train_global: DictConfig, tmp_path: Path) -> DictConfig:
+def cfg_train(cfg_train_global: DictConfig, tmp_path: Path, tiny_mnist) -> DictConfig:
     """A pytest fixture built on top of the `cfg_train_global()` fixture, which accepts a temporary
     logging path `tmp_path` for generating a temporary logging path.
 
@@ -53,6 +54,9 @@ def cfg_train(cfg_train_global: DictConfig, tmp_path: Path) -> DictConfig:
 
     with open_dict(cfg):
         cfg.paths.output_dir = str(tmp_path)
+        cfg.data.data_dir = str(tiny_mnist)
+        cfg.data.batch_size = 8
+        cfg.fold = 0
         cfg.paths.log_dir = str(tmp_path)
 
     yield cfg
@@ -73,4 +77,7 @@ def tiny_mnist(tmp_path):
         (raw / f"{split}-labels-idx1-ubyte").write_bytes(
             struct.pack(">II", 2049, 32) + bytes(i % 10 for i in range(32))
         )
+    (tmp_path / "data/fold.csv").write_text(
+        "sample_id,fold\n" + "".join(f"{i},{(i // 10 + i % 10 + 2) % 5}\n" for i in range(32))
+    )
     return tmp_path / "data"

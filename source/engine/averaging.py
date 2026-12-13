@@ -15,6 +15,10 @@ def build_average(model, cfg):
         average.update_parameters(model)
         return average
     if cfg.swa:
+        if cfg.task == "detection":
+            raise ValueError(
+                "SWA BatchNorm recalibration requires tensor batches; use EMA for Faster R-CNN"
+            )
         if not 1 <= cfg.swa_start <= cfg.trainer.max_epochs:
             raise ValueError("swa_start is a one-based epoch in the training range")
         return AveragedModel(model)

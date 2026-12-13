@@ -8,14 +8,13 @@ from concurrent.futures import ProcessPoolExecutor
 import torch
 from omegaconf import OmegaConf
 
-from source.utils.builders import build_data
-from source.utils.rich_utils import job_log_handler
+from source.utils.console import job_log_handler
 
 assigned_gpu = None
 
 
 def fold_devices(cfg, folds):
-    if not folds or not cfg.train:
+    if not folds:
         raise ValueError("parallel=true requires training with fold=2, fold=0,3 or fold=all")
     if (
         cfg.trainer.get("strategy") == "ddp"
@@ -45,23 +44,15 @@ def _bind_gpu(devices, log_path):
 
 
 def _collect_fold(config):
-    from source.train import train
+    from source.train import train_split
 
-    logging.getLogger(__name__).info(
-        "Training fold %s on GPU %s", config["data"]["fold"], assigned_gpu
-    )
-    metrics, objects = train(OmegaConf.create(config))
-    size = (
-        len(objects["datamodule"].data_val.dataset)
-        if any(k.startswith("oof/") for k in metrics)
-        else None
-    )
-    return metrics, objects["inference_path"], size
+    logging.getLogger(__name__).info("Training fold %s on GPU %s", config["fold"], assigned_gpu)
+    metrics, objects = train_split(OmegaConf.create(config))
+    return metrics, objects["inference_path"]
 
 
 def parallel_folds(jobs, devices):
-    """Prepare shared data once and return only CPU metrics and paths, in request order."""
-    build_data(jobs[0].data).prepare_data()
+    """Return only CPU metrics and checkpoint paths, in request order."""
     context = mp.get_context("spawn")
     slots = context.SimpleQueue()
     for device in devices:

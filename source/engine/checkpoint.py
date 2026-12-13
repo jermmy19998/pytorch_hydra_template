@@ -55,7 +55,8 @@ def resume_signature(cfg, world_size):
         if key in cfg
     }
     settings["world_size"] = world_size
-    settings["data"] = {k: cfg.data.get(k) for k in ("batch_size", "seed", "_target_")}
+    settings["data"] = {k: cfg.data.get(k) for k in ("batch_size", "seed")}
+    settings["transforms"] = OmegaConf.to_container(cfg.data.transforms, resolve=True)
     settings["trainer"] = {
         k: cfg.trainer.get(k)
         for k in (
@@ -158,6 +159,25 @@ def resume_checkpoint(
         raise ValueError("Resume requires the same metric monitor and mode")
     if strict:
         previous = state.get("signature")
+        legacy = previous is not None and previous.get("data", {}).get("_target_") in {
+            "source.dataset.dataset.MNISTDataModule",
+            "source.dataset.mnist_datamodule.MNISTDataModule",
+        }
+        if (
+            previous
+            and "data" in previous
+            and (legacy or previous["data"].get("_target_") is None)
+        ):
+            previous["data"].pop("_target_", None)
+        if previous is not None and "transforms" not in previous:
+            previous["transforms"] = {
+                "mean": [0.1307],
+                "std": [0.3081],
+                "horizontal_flip": 0.0,
+                "vertical_flip": 0.0,
+                "rgb_mean": None,
+                "rgb_std": None,
+            }
         if previous is not None and previous != signature:
             changed = [key for key in previous if previous[key] != signature.get(key)]
             raise ValueError(f"Resume settings differ: {changed}")
@@ -166,7 +186,10 @@ def resume_checkpoint(
         ):
             raise ValueError("Resume world size differs")
         digest = state.get("run", {}).get("data_sha256")
-        if digest and (not hasattr(data, "fingerprint") or data.fingerprint() != digest):
+        if digest and (
+            not hasattr(data, "fingerprint")
+            or (data.fingerprint(legacy=True) if legacy else data.fingerprint()) != digest
+        ):
             raise ValueError("Resume dataset fingerprint differs")
     if state.get("raw_model") is not None:
         model.load_state_dict(state["raw_model"])
@@ -186,7 +209,10 @@ def resume_checkpoint(
             if "num_bad_epochs" in inner:
                 scheduler.lr_scheduler.load_state_dict(inner)
     scaler.load_state_dict(state["scaler"])
-    data.load_state_dict(state["data"])
+    if data.state_dict() != state["data"]:
+        raise ValueError(
+            "Checkpoint fold settings differ. Use the original fold.csv and input settings; replay pre-CSV runs with their archived code."
+        )
     if early and state["early"]:
         early.best, early.wait = state["early"]
     if checkpoint and state["checkpoint"]:

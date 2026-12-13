@@ -1,5 +1,0 @@
-mlflow:
-  _target_: source.engine.loggers.MLFlowLogger
-  tracking_uri: sqlite:///${paths.log_dir}/mlflow.db
-  tags: null
-  experiment_name: default

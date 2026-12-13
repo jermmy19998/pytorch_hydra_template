@@ -13,7 +13,7 @@ from source.engine.callbacks import EarlyStopping, ModelCheckpoint
 from source.engine.loggers import CSVLogger, TensorBoardLogger
 from source.engine.metrics import ClassificationMetrics
 from source.train import train
-from source.utils.logging_utils import record_metrics
+from source.utils.logging import record_metrics
 
 
 def test_patience_counts_checks():
@@ -76,7 +76,6 @@ def test_tensorboard(tmp_path):
 @pytest.mark.slow
 def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path, tiny_mnist):
     cfg_train.data.data_dir = str(tiny_mnist)
-    cfg_train.data.train_val_test_split = [24, 8, 32]
     cfg_train.data.batch_size = 16
     cfg_train.data.num_workers = 2
     HydraConfig().set_config(cfg_train)
@@ -90,7 +89,7 @@ def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path, tiny_mnist):
         {"csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}}
     )
     train(cfg_train)
-    cfg_train.ckpt_path = str(tmp_path / "resume" / "checkpoints" / "last.ckpt")
+    cfg_train.ckpt_path = str(tmp_path / "resume" / "fold_0/checkpoints" / "last.ckpt")
     cfg_train.trainer.max_epochs = 2
     _, resumed = train(cfg_train)
     assert resumed["global_step"] == full["global_step"] == 4
@@ -141,11 +140,9 @@ def test_validation_schedule(cfg_train, tiny_mnist, monkeypatch, stop_mid_epoch)
 
     HydraConfig().set_config(cfg_train)
     cfg_train.data.data_dir = str(tiny_mnist)
-    cfg_train.data.train_val_test_split = [24, 8, 32]
     cfg_train.data.batch_size = 6
     cfg_train.trainer.limit_train_batches = 4
     cfg_train.trainer.limit_val_batches = 1
-    cfg_train.trainer.limit_test_batches = 2
     with open_dict(cfg_train):
         cfg_train.trainer.val_check_interval = 0.5
         cfg_train.callbacks.early_stopping.stopping_threshold = -1.0
@@ -162,7 +159,7 @@ def test_validation_schedule(cfg_train, tiny_mnist, monkeypatch, stop_mid_epoch)
     metrics, objects = train(cfg_train)
     assert calls == ([1, 2] if stop_mid_epoch else [1, 1, 2])
     assert objects["global_step"] == (2 if stop_mid_epoch else 4)
-    assert {"val/acc_best", "train/loss", "test/acc"} <= metrics.keys()
+    assert {"val/acc_best", "train/loss", "oof/acc"} <= metrics.keys()
 
 
 def test_validation_predictions_and_no_collectives(monkeypatch):
@@ -203,7 +200,6 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
 
     HydraConfig().set_config(cfg_train)
     cfg_train.data.data_dir = str(tiny_mnist)
-    cfg_train.data.train_val_test_split = [24, 8, 32]
     cfg_train.data.batch_size = 8
     cfg_train.logger = OmegaConf.create(
         {"csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}}
@@ -213,9 +209,10 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
         folder = tmp_path / cfg_train.run_id
         cfg_train.paths.output_dir = str(folder)
         metrics, objects = train(cfg_train)
+        folder = folder / "fold_0"
         report = json.loads((folder / "run.json").read_text())
         params = yaml.safe_load((folder / "csv/hparams.yaml").read_text())
-        assert report["run_name"] == params["run_name"] == folder.name
+        assert report["run_name"] == params["run_name"] == folder.parent.name + "_fold0"
         assert report["best_model_path"] == objects["best_model_path"]
         assert report["best_score"] == pytest.approx(metrics["val/acc"].item())
         saved = torch.load(report["best_model_path"], weights_only=True, map_location="cpu")
@@ -227,7 +224,7 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
         assert info["loss"] == info["metrics"]["val/loss"]
         assert "train/loss" in info["metrics"]
         assert saved["run"]["seed"] == seed
-        assert saved["run"]["run_name"] == folder.name
+        assert saved["run"]["run_name"] == folder.parent.name + "_fold0"
         assert saved["run"]["snapshot_id"] == report["snapshot_id"] == params["snapshot_id"]
         with ZipFile(report["snapshot_path"]) as archive:
             config = yaml.safe_load(archive.read("resolved.yaml"))
@@ -238,7 +235,7 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
                 json.loads(archive.read("manifest.json"))["data_sha256"] == report["data_sha256"]
             )
             assert not any(n.startswith("configs/local/") for n in archive.namelist())
-    assert len(list(tmp_path.glob("*/run.json"))) == 2
+    assert len(list(tmp_path.glob("*/fold_0/run.json"))) == 2
 
 
 def test_local_snapshot_tracks_edits_without_repository(tmp_path, monkeypatch):
@@ -369,7 +366,7 @@ def test_mid_epoch_best_and_unvalidated_last(cfg_train, tiny_mnist, tmp_path, mo
     HydraConfig().set_config(cfg_train)
     cfg_train.data.data_dir = str(tiny_mnist)
     cfg_train.data.batch_size = 8
-    cfg_train.data.folds = [0]
+    cfg_train.fold = [0]
     cfg_train.oof = False
     cfg_train.trainer.limit_train_batches = 1.0
     cfg_train.trainer.val_check_interval = 1
@@ -415,7 +412,7 @@ def test_average_resume(cfg_train, tiny_mnist, tmp_path, method):
     HydraConfig().set_config(cfg_train)
     cfg_train.data.data_dir = str(tiny_mnist)
     cfg_train.data.batch_size = 8
-    cfg_train.data.folds = [0]
+    cfg_train.fold = [0]
     cfg_train.trainer.limit_train_batches = 1.0
     cfg_train.trainer.accumulate_grad_batches = 2
     cfg_train[method] = True
@@ -447,7 +444,9 @@ def test_timm_warmup_per_update():
     from source.engine.scheduler import build_scheduler
 
     optimizer = torch.optim.SGD(torch.nn.Linear(2, 1).parameters(), lr=0.1)
-    config = OmegaConf.load("configs/scheduler/cosine.yaml")
+    from source.config import PRESETS
+
+    config = OmegaConf.create(PRESETS["groups"]["scheduler"]["cosine"])
     config.update(T_max=3, warmup_epochs=1, warmup_lr=0.01, interval="step")
     scheduler = build_scheduler(config, optimizer, updates_per_epoch=2)
     assert type(scheduler).__module__.startswith("timm.")

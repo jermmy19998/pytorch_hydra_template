@@ -1,6 +1,0 @@
-_target_: timm.scheduler.cosine_lr.CosineLRScheduler
-T_max: ${trainer.max_epochs}
-warmup_epochs: 0
-warmup_lr: 0.000001
-min_lr: 0.0
-interval: epoch

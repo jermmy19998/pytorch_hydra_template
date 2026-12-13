@@ -1,5 +1,0 @@
-monitor: val/mae
-mode: min
-meter:
-  _target_: source.engine.metrics.RegressionMetrics
-  _partial_: true

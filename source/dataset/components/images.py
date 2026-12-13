@@ -9,7 +9,7 @@ from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from .transforms import mnist_transforms
+from .transforms import mnist_transforms, normalization
 
 
 def read_array(path):
@@ -68,7 +68,9 @@ def stacks(rows):
 
 
 class CSVImages(Dataset):
-    def __init__(self, rows, kind="2d", size=28, task="classification", predict=False):
+    def __init__(
+        self, rows, kind="2d", size=28, task="classification", predict=False, transforms=None
+    ):
         self.rows = list(rows.values())
         self.kind, self.size, self.task, self.predict = kind, size, task, predict
         if kind not in ("2d", "2.5d", "3d", "rgb"):
@@ -84,7 +86,8 @@ class CSVImages(Dataset):
             )
         ):
             raise ValueError("image_size must be positive, null, or [D,H,W] for 3d")
-        self.transform = mnist_transforms()
+        self.transform = mnist_transforms(transforms)
+        self.rgb_norm = normalization(transforms, rgb=True) if transforms else torch.nn.Identity()
         self.context = {}
         if kind == "2.5d":
             for items in stacks(self.rows).values():
@@ -125,6 +128,8 @@ class CSVImages(Dataset):
         if self.size and x.ndim == 4:
             shape = (self.size,) * 3 if type(self.size) is int else tuple(self.size)
             x = F.interpolate(x[None], size=shape, mode="trilinear", align_corners=False)[0]
+        if self.kind == "rgb":
+            x = self.rgb_norm(x)
         if self.predict:
             return x
         label = row.get("target")

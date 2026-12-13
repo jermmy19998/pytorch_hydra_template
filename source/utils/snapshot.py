@@ -43,7 +43,8 @@ def _replay(config, manifest):
     if manifest.get("fold_sha256"):
         job.data.fold_csv = "${oc.env:PROJECT_ROOT}/fold.csv"
     job.parallel = False
-    job.data.folds = None
+    if "fold" in job:
+        job.fold = [job.fold]
     job.run_id = "replay_${now:%Y%m%d_%H%M%S_%f}"
     job.logger = {
         "csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}

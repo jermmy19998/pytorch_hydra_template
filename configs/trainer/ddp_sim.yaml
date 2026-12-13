@@ -1,7 +1,0 @@
-defaults:
-  - default
-
-strategy: ddp
-accelerator: cpu
-devices: auto  # torchrun --nproc-per-node determines LOCAL_WORLD_SIZE
-sync_batchnorm: false

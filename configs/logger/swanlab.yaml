@@ -1,9 +1,0 @@
-swanlab:
-  _target_: source.engine.loggers.SwanLabLogger
-  project: torch-hydra-template
-  name: null
-  workspace: null
-  mode: offline  # Set online explicitly to sync to SwanLab Cloud.
-  log_dir: ${paths.output_dir}/swanlog
-  tags: ${tags}
-  job_type: ${task_name}
