@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.6.1</h1>
+<h1 align="center">PyTorch Hydra Template · v0.6.2</h1>
 
 <div align="center">
 
@@ -78,7 +78,7 @@ Dependencies and CLI entry points are defined in `pyproject.toml`. Reinstall the
 
 The first run downloads MNIST into `data/`. Defaults: CPU, 10 epochs, batch size 128, Adam LR 0.001. The official training set supplies 55,000 training and 5,000 validation images; all 10,000 official test images stay separate. Use `data.split=legacy` only to reproduce the older pooled split.
 
-## Training options in v0.6.1
+## Training options in v0.6.2
 
 `task=classification` is the default. `task=regression` predicts a single number with MSE and MAE by default. The example treats the digit as a numeric target. Replace the data in [dataset.py](source/dataset/dataset.py); [loader.py](source/dataset/loader.py) handles loaders and samplers. Regression uses shuffled folds, not class stratification.
 
@@ -409,7 +409,7 @@ python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.d
 
 Training defaults to `seed=42` (`seed=null` opts out). `data.split_seed` and `data.fold_seed` independently default to 42. `trainer.deterministic=true` enforces deterministic algorithms and disables cuDNN benchmarking; unsupported operations can fail. Set the environment before Python starts. Strict mode is optional and can slow training.
 
-Use a fresh directory for each run. For each saved run or fold, `run.json` points to the best checkpoint, last checkpoint and `repro/<snapshot_id>.zip`. The native checkpoint's `run` metadata, CSV hyperparameters and SwanLab config share that snapshot ID. Non-debug training captures the working `source/**/*.py`, YAML configs (except `configs/local`), resolved settings, package versions, Git revision when available, runtime details and file hashes. A change inside the same model or metric file is captured even before a commit. Treat archives as private: resolved configuration may contain sensitive values.
+Use a fresh directory for each run. For each saved run or fold, `run.json` points to the best checkpoint, last checkpoint and `repro/<snapshot_id>.zip`. The native checkpoint's `run` metadata, CSV hyperparameters and SwanLab config share that snapshot ID. Non-debug training captures the working `source/**/*.py`, YAML configs (except `configs/local`), resolved settings, package versions, runtime details and file hashes. Snapshots read files directly from disk at training time, including local edits and new source files. They require neither Git nor GitHub. Treat archives as private: resolved configuration may contain sensitive values.
 
 To replay, replace `YOUR_RUN_ID` (append `/fold_0` for a fold). Use a trusted archive, the same environment and original data. Check `requirements.lock` and `manifest.json` when recreating an environment. The replay uses CSV only and a fresh output directory.
 
@@ -691,7 +691,7 @@ If you use this native PyTorch template in your research, please cite the versio
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.6.1},
+  version = {0.6.2},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.6.1</h1>
+<h1 align="center">PyTorch Hydra Template · v0.6.2</h1>
 
 <div align="center">
 
@@ -78,7 +78,7 @@ python source/train.py trainer.max_epochs=1 logger=csv seed=0
 
 首次运行会下载 MNIST 至 `data/`。默认 CPU 训练 10 轮，全局批量 128，Adam 学习率 0.001。官方训练集划分为 55,000 张训练、5,000 张验证，官方 10,000 张测试图像保持独立。仅在复现旧实验时使用 `data.split=legacy` 合并重划。
 
-## v0.6.1 训练选项
+## v0.6.2 训练选项
 
 默认 `task=classification`。`task=regression` 使用单输出、MSE 损失和 MAE 指标，示例把数字标签当数值目标。更换数据时修改 [dataset.py](source/dataset/dataset.py)，加载与采样在 [loader.py](source/dataset/loader.py)。分类使用分层折，回归使用打乱后的普通折。
 
@@ -409,7 +409,7 @@ python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.d
 
 训练默认 `seed=42`，可用 `seed=null` 关闭。普通划分 `data.split_seed`、交叉验证划分 `data.fold_seed` 独立设置，默认都是 42。`trainer.deterministic=true` 强制使用确定性算法并关闭 cuDNN benchmark；不支持的操作可能报错，训练也可能变慢。环境变量应在启动 Python 前设置。
 
-每次实验请使用新目录。每次保存权重时，运行目录或各折目录下的 `run.json` 会记录最佳权重、最后一轮权重和 `repro/<snapshot_id>.zip` 路径。原生检查点的 `run`、CSV 超参数和 SwanLab 配置中都有同一个快照 ID。正常训练（不含 `fast_dev_run`）会保存当时的 `source/**/*.py`、YAML 配置（排除 `configs/local`）、解析后的配置、依赖版本、可用的 Git 提交号、运行环境和文件哈希。即使在同名文件中改模型或指标且尚未提交，快照仍会保存这次修改。解析后的配置可能含敏感信息，请勿直接公开快照。
+每次实验请使用新目录。每次保存权重时，运行目录或各折目录下的 `run.json` 会记录最佳权重、最后一轮权重和 `repro/<snapshot_id>.zip` 路径。原生检查点的 `run`、CSV 超参数和 SwanLab 配置中都有同一个快照 ID。正常训练（不含 `fast_dev_run`）会保存当时的 `source/**/*.py`、YAML 配置（排除 `configs/local`）、解析后的配置、依赖版本、运行环境和文件哈希。快照在训练时直接读取本地磁盘上的文件，包括已保存的修改和新增的源码文件，不依赖 Git 或 GitHub。解析后的配置可能含敏感信息，请勿直接公开快照。
 
 替换下面的 `YOUR_RUN_ID`，多折时再追加 `/fold_0` 等折目录。只解压可信快照，使用相同环境与原始数据。重建环境时对照 `requirements.lock` 和 `manifest.json`。复现默认只写 CSV，结果保存到新目录。
 
@@ -689,7 +689,7 @@ ruff format --check .
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.6.1},
+  version = {0.6.2},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

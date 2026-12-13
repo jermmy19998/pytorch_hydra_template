@@ -241,6 +241,37 @@ def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
     assert len(list(tmp_path.glob("*/run.json"))) == 2
 
 
+def test_local_snapshot_tracks_edits_without_repository(tmp_path, monkeypatch):
+    import hashlib
+    from zipfile import ZipFile
+
+    from source.utils import snapshot
+
+    monkeypatch.setattr(snapshot, "ROOT", tmp_path)
+    source = tmp_path / "source/model.py"
+    source.parent.mkdir()
+    cfg = OmegaConf.create(
+        {
+            "paths": {"output_dir": str(tmp_path)},
+            "trainer": {},
+            "data": {},
+            "model": {},
+            "metric": {"meter": {}, "monitor": "val/loss"},
+        }
+    )
+    snapshots = []
+    for content in (b"width = 32\n", b"width = 64\n"):
+        source.write_bytes(content)
+        snapshots.append(snapshot.save_snapshot(cfg, None, torch.device("cpu"), 1))
+    assert snapshots[0]["snapshot_id"] != snapshots[1]["snapshot_id"]
+    for run, expected in zip(snapshots, (b"width = 32\n", b"width = 64\n"), strict=True):
+        with ZipFile(run["snapshot_path"]) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            assert "git_commit" not in manifest
+            assert archive.read("source/model.py") == expected
+            assert manifest["files"]["source/model.py"] == hashlib.sha256(expected).hexdigest()
+
+
 def test_compact_progress(capsys):
     from source.engine.callbacks import RichProgressBar
 

@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import platform
-import subprocess
 from importlib.metadata import distributions
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -14,15 +13,6 @@ import yaml
 from omegaconf import OmegaConf
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def _revision():
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, stderr=subprocess.DEVNULL, text=True
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
 
 
 def _sources():
@@ -60,7 +50,7 @@ def _replay(config, manifest):
 
 
 def save_snapshot(cfg, data, device, world_size):
-    """Archive local edits too. Do not copy datasets, environment files or Git history."""
+    """Capture local source and configuration without consulting version control."""
     job = OmegaConf.masked_copy(cfg, [k for k in cfg if k != "hydra"])
     config = OmegaConf.to_container(job, resolve=True)
     files = _sources()
@@ -74,7 +64,6 @@ def save_snapshot(cfg, data, device, world_size):
     files["requirements.lock"] = ("\n".join(packages) + "\n").encode()
     files["resolved.yaml"] = yaml.safe_dump(config).encode()
     manifest = {
-        "git_commit": _revision(),
         "python": platform.python_version(),
         "platform": platform.platform(),
         "torch": str(torch.__version__),
