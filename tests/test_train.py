@@ -1,7 +1,5 @@
 import csv
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +8,7 @@ from omegaconf import DictConfig, open_dict
 
 from source.train import train
 from tests.helpers.run_if import RunIf
+from tests.helpers.run_sh_command import run_ddp
 
 
 def test_train_fast_dev_run(cfg_train: DictConfig) -> None:
@@ -68,19 +67,12 @@ def test_train_epoch_double_val_loop(cfg_train: DictConfig) -> None:
 @pytest.mark.slow
 def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
     """Train and test a checkpoint under torchrun using tiny offline MNIST-format files."""
-    launcher = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nproc-per-node=2",
-    ]
     args = [
         "trainer=ddp_sim",
         "logger=csv",
         "data.batch_size=16",
         "data.train_val_test_split=[32,15,17]",
-        f"paths.data_dir={tiny_mnist}",
+        f"paths.data_dir={tiny_mnist.as_posix()}",
     ]
     results = []
     for stage in ("train", "test"):
@@ -96,9 +88,8 @@ def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
         )
         if stage == "train":
             extra.append("callbacks.model_checkpoint.save_top_k=0")
-        subprocess.run(
-            [*launcher, "source/train.py", *args, *extra, f"hydra.run.dir={folder.as_posix()}"],
-            check=True,
+        run_ddp(
+            ["source/train.py", *args, *extra, f"hydra.run.dir={folder.as_posix()}"],
             timeout=120,
         )
         with (folder / "csv/metrics.csv").open() as file:

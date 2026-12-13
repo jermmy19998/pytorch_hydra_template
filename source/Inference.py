@@ -18,6 +18,7 @@ if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
+from source import engine
 from source.dataset.components.transforms import mnist_transforms
 from source.engine.checkpoint import load_weights
 from source.utils.builders import build_device
@@ -56,13 +57,7 @@ def ensemble(model, loader, paths, device, amp_dtype=None):
     model.eval()
     for path in paths:
         load_weights(model, path)
-        outputs = []
-        for batch in loader:
-            images = batch if torch.is_tensor(batch) else batch[0]
-            with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                logits = model(images.to(device))
-            outputs.append(logits.float().softmax(dim=1).cpu())
-        probs = torch.cat(outputs)
+        probs = engine.predict_one_epoch(model, loader, device, amp_dtype=amp_dtype)
         if total is None:
             total = probs
         else:

@@ -1,5 +1,7 @@
 """Deterministic stratified folds for single-label classification."""
 
+import re
+
 import torch
 from omegaconf import ListConfig
 
@@ -24,6 +26,22 @@ def stratified_indices(targets, fold, num_folds, seed):
     ].tolist()
 
 
+def fold_overrides(args):
+    """Expand fold shorthand before Hydra interprets commas as a sweep."""
+    selectors = [a for a in args if a.startswith(("fold=", "data.folds="))]
+    if not any(a.startswith("fold=") for a in selectors):
+        return args
+    if len(selectors) != 1:
+        raise ValueError("Specify fold or data.folds only once")
+    arg = selectors[0]
+    value = arg.split("=", 1)[1]
+    if value != "all":
+        if not re.fullmatch(r"[0-9]+(,[0-9]+)*", value):
+            raise ValueError("Use fold=2, fold=0,3 or fold=all")
+        value = f"[{value}]"
+    return [f"data.folds={value}" if item == arg else item for item in args]
+
+
 def selected_folds(cfg):
     folds = cfg.data.get("folds")
     if folds is None:
@@ -32,6 +50,8 @@ def selected_folds(cfg):
         folds = [cfg.data.fold]
     elif cfg.data.get("fold") is not None:
         raise ValueError("Choose data.fold or data.folds, not both")
+    if folds == "all":
+        folds = list(range(cfg.data.num_folds))
     if not isinstance(folds, (ListConfig, list)) or not folds:
         raise ValueError("data.folds must be a nonempty list or null")
     k = cfg.data.num_folds

@@ -10,13 +10,15 @@ class ClassificationMetrics:
 
     @torch.no_grad()
     def update(self, loss, predictions, targets):
+        if predictions.ndim > targets.ndim:
+            predictions = predictions.argmax(dim=1)
         self.totals[0] += loss.detach().float() * targets.numel()
         self.totals[1] += (predictions == targets).sum()
         self.totals[2] += targets.numel()
 
-    def compute(self):
+    def compute(self, *, sync_dist=True):
         totals = self.totals.clone()
-        if dist.is_initialized():
+        if sync_dist and dist.is_initialized():
             dist.all_reduce(totals)
         loss, correct, count = totals.tolist()
         if not count:

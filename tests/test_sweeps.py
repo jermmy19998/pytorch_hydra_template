@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from tests.helpers.run_if import RunIf
-from tests.helpers.run_sh_command import run_sh_command
+from tests.helpers.run_sh_command import run_ddp, run_sh_command
 
 startfile = "source/train.py"
 overrides = ["logger=[]"]
@@ -59,7 +59,7 @@ def test_hydra_sweep_ddp_sim(tmp_path: Path) -> None:
         "+trainer.limit_test_batches=0.1",
         "model.optimizer.lr=0.005,0.01,0.02",
     ] + overrides
-    run_sh_command(["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2", *command])
+    run_ddp(command)
 
 
 @pytest.mark.slow
@@ -100,4 +100,4 @@ def test_optuna_sweep_ddp_sim_wandb(tmp_path: Path) -> None:
         "+trainer.limit_test_batches=0.1",
         "logger=wandb",
     ]
-    run_sh_command(["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2", *command])
+    run_ddp(command)

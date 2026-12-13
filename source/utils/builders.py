@@ -75,7 +75,6 @@ def setup_stage(data, model, device, stage):
     data.setup(stage, rank=current_rank(), world_size=world_size())
     try:
         model.to(device)
-        model.setup(stage)
         yield
     finally:
         data.teardown(stage)

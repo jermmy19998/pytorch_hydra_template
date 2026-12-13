@@ -6,6 +6,10 @@ defaults:
   - _self_
   - data: mnist
   - model: mnist
+  - optimizer: adam
+  - scheduler: plateau
+  - loss: cross_entropy
+  - metric: accuracy
   - callbacks: default
   - logger: null # set logger here or use command line (e.g. `python source/train.py logger=tensorboard`)
   - trainer: default
@@ -31,6 +35,9 @@ defaults:
 data:
   folds: null
 
+# Schedule independent folds on visible GPUs instead of using DDP.
+parallel: false
+
 # task name, determines output directory path
 task_name: "train"
 
@@ -54,7 +61,7 @@ seed: null
 hydra:
   help:
     header: |
-      Train a classifier | 训练分类模型
+      Train a classifier
       Usage: python source/train.py [group=option] [key=value ...]
         python source/train.py debug=fdr                         # one batch, no logging
         python source/train.py trainer.max_epochs=5 data.batch_size=64
@@ -63,8 +70,10 @@ hydra:
         python source/train.py train=false test=true ckpt_path=logs/example/checkpoints/last.ckpt
         python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt
         torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
-        python source/train.py -m model.optimizer.lr=0.001,0.003
-        python source/train.py 'data.folds=[0]' test=false seed=42
-        python source/train.py 'data.folds=[0,1,2,3,4]' test=false seed=42
-      --cfg job: print configuration without training | 仅显示配置
-      --hydra-help: Hydra options | Hydra 参数
+        python source/train.py -m optimizer.lr=0.001,0.003
+        python source/train.py optimizer=adamw scheduler=cosine loss.label_smoothing=0.1
+        python source/train.py fold=2 test=false seed=42
+        python source/train.py fold=0,3 test=false seed=42
+        python source/train.py fold=all parallel=true test=false seed=42  # one fold per GPU
+      --cfg job: print configuration without training
+      --hydra-help: Hydra options

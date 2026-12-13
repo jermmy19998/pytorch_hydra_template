@@ -12,33 +12,30 @@ class CSVLogger:
         self.folder = Path(save_dir) / name
         self.folder.mkdir(parents=True, exist_ok=True)
         self.prefix = prefix
-        self.file = (self.folder / "metrics.csv").open("w", encoding="utf-8", newline="")
-        fields = ["step", "epoch"] + [
-            prefix + k
-            for k in (
-                "train/loss",
-                "train/acc",
-                "val/loss",
-                "val/acc",
-                "val/acc_best",
-                "oof/acc",
-                "test/loss",
-                "test/acc",
-            )
-        ]
-        self.writer = csv.DictWriter(self.file, fieldnames=fields)
+        self.file = (self.folder / "metrics.csv").open("w+", encoding="utf-8", newline="")
+        self.fields = ["step", "epoch"]
+        self.writer = csv.DictWriter(self.file, fieldnames=self.fields)
         self.writer.writeheader()
 
     def log_hyperparams(self, params):
         (self.folder / "hparams.yaml").write_text(yaml.safe_dump(params), encoding="utf-8")
 
     def log_metrics(self, metrics, step):
-        self.writer.writerow(
-            {
-                "step": step,
-                **{self.prefix + k if k != "epoch" else k: v for k, v in metrics.items()},
-            }
-        )
+        row = {
+            "step": step,
+            **{self.prefix + k if k != "epoch" else k: v for k, v in metrics.items()},
+        }
+        new_fields = [key for key in row if key not in self.fields]
+        if new_fields:
+            # Extend the header only when a new stage or metric first appears.
+            self.file.seek(0)
+            previous = list(csv.DictReader(self.file))
+            self.file.seek(0)
+            self.file.truncate()
+            self.fields.extend(new_fields)
+            self.writer.writeheader()
+            self.writer.writerows(previous)
+        self.writer.writerow(row)
         self.file.flush()
 
     def close(self):

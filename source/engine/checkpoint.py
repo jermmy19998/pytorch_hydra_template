@@ -16,7 +16,9 @@ def checkpoint_state(
     optimizer,
     scheduler,
     scaler,
-    best_acc,
+    best_score,
+    monitor,
+    mode,
     data,
     early,
     device,
@@ -33,7 +35,9 @@ def checkpoint_state(
         optimizer=optimizer.state_dict(),
         scheduler=scheduler.state_dict() if scheduler else None,
         scaler=scaler.state_dict(),
-        best_acc=best_acc,
+        best_score=best_score,
+        monitor=monitor,
+        mode=mode,
         data=data.state_dict(),
         checkpoint=None,
         early=(early.best, early.wait) if early else None,
@@ -52,11 +56,13 @@ def load_weights(model, path):
 
 
 def resume_checkpoint(
-    path, *, model, optimizer, scheduler, scaler, data, early, checkpoint, device
+    path, *, model, optimizer, scheduler, scaler, data, early, checkpoint, device, monitor, mode
 ):
     state = load_weights(model, path)
     if "optimizer" not in state:
         raise ValueError("Resume requires a full native checkpoint, not weights alone")
+    if (state.get("monitor", "val/acc"), state.get("mode", "max")) != (monitor, mode):
+        raise ValueError("Resume requires the same metric monitor and mode")
     optimizer.load_state_dict(state["optimizer"])
     if scheduler and state["scheduler"] is not None:
         scheduler.load_state_dict(state["scheduler"])
@@ -73,4 +79,4 @@ def resume_checkpoint(
     np.random.set_state(state["numpy_rng"])
     if device.type == "cuda" and state["cuda_rng"] is not None:
         torch.cuda.set_rng_state(state["cuda_rng"], device)
-    return state["epoch"] + 1, state["global_step"], state["best_acc"]
+    return state["epoch"] + 1, state["global_step"], state.get("best_score", state.get("best_acc"))

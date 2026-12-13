@@ -23,9 +23,13 @@ from source.engine.callbacks import (
     ModelCheckpoint,
     RichModelSummary,
     RichProgressBar,
+    direction,
 )
 from source.engine.checkpoint import checkpoint_state, load_weights, resume_checkpoint
 from source.engine.distributed import distributed_cli, launch
+from source.engine.loss import build_loss
+from source.engine.optimizer import build_optimizer
+from source.engine.scheduler import build_scheduler, step_scheduler
 from source.utils import extras, get_metric_value, task_wrapper
 from source.utils.builders import (
     build_components,
@@ -56,6 +60,8 @@ def train(cfg: DictConfig):
         options = cfg.trainer
         device = build_device(options)
         model, data, callbacks, loggers = build_components(cfg, stack)
+        criterion = build_loss(cfg.loss, device)
+        meter = hydra.utils.instantiate(cfg.metric.meter)
         progress = find_callback(callbacks, RichProgressBar) if primary else None
         profile = primary and options.get("profiler")
         path = cfg.get("ckpt_path")
@@ -75,9 +81,10 @@ def train(cfg: DictConfig):
             scores = engine.valid_one_epoch(
                 model,
                 batches(loader, count, progress, f"{stage} {epoch}"),
-                model.criterion,
+                criterion,
                 device,
                 amp_dtype=dtype,
+                meter=meter,
             )
             if profile:
                 log.info("%s took %.3f s", stage, perf_counter() - started)
@@ -91,8 +98,13 @@ def train(cfg: DictConfig):
             fast = options.get("fast_dev_run", False)
             early = None if fast else find_callback(callbacks, EarlyStopping)
             checkpoint = None if fast else find_callback(callbacks, ModelCheckpoint)
+            if options.get("compile"):
+                model.compile()
             network = wrap_ddp(model, device, options.get("sync_batchnorm", False))
-            optimizer, scheduler = model.configure_optimizers()
+            optimizer = build_optimizer(cfg.optimizer, model)
+            scheduler = build_scheduler(cfg.get("scheduler"), optimizer)
+            monitor = cfg.metric.monitor.removeprefix("val/")
+            sign = direction(cfg.metric.mode)
             scaler = torch.amp.GradScaler(device.type, enabled=dtype == torch.float16)
             checkpoint_args = {
                 "model": model,
@@ -101,11 +113,13 @@ def train(cfg: DictConfig):
                 "scaler": scaler,
                 "data": data,
                 "early": early,
+                "monitor": cfg.metric.monitor,
+                "mode": cfg.metric.mode,
                 "device": device,
             }
-            start, global_step, best_acc = 0, 0, 0.0
+            start, global_step, best_score = 0, 0, None
             if path:
-                start, global_step, best_acc = resume_checkpoint(
+                start, global_step, best_score = resume_checkpoint(
                     path, checkpoint=checkpoint, **checkpoint_args
                 )
             summary = find_callback(callbacks, RichModelSummary)
@@ -121,10 +135,12 @@ def train(cfg: DictConfig):
             epoch = max(0, start - 1)
 
             def check_validation(*, mid_epoch):
-                nonlocal best_acc
+                nonlocal best_score
                 scores = score(val_loader, "val")
-                best_acc = max(best_acc, scores["acc"])
-                record("val", {**scores, "acc_best": best_acc})
+                value = scores[monitor]
+                if best_score is None or sign * value > sign * best_score:
+                    best_score = value
+                record("val", {**scores, f"{monitor}_best": best_score})
                 if not early or (mid_epoch and early.check_on_train_epoch_end):
                     return False
                 return early.check(metrics) and epoch + 1 >= options.min_epochs
@@ -147,11 +163,12 @@ def train(cfg: DictConfig):
                 scores = engine.train_one_epoch(
                     network,
                     batches(train_loader, train_count, progress, f"train {epoch}"),
-                    model.criterion,
+                    criterion,
                     optimizer,
                     device,
                     scaler=scaler,
                     amp_dtype=dtype,
+                    meter=meter,
                     max_grad_norm=options.get("gradient_clip_val"),
                     on_batch_end=after_batch if mid_epoch else None,
                 )
@@ -160,11 +177,7 @@ def train(cfg: DictConfig):
                 record("train", scores)
                 if validate_epoch and not should_stop:
                     should_stop = check_validation(mid_epoch=False)
-                if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-                    if validate_epoch:
-                        scheduler.step(metrics["val/loss"])
-                elif scheduler:
-                    scheduler.step()
+                step_scheduler(scheduler, cfg.get("scheduler"), metrics, validate_epoch)
                 if checkpoint and primary and (validate_epoch or not checkpoint.monitor):
                     checkpoint.save(
                         epoch=epoch,
@@ -175,7 +188,7 @@ def train(cfg: DictConfig):
                             checkpoint_state,
                             epoch=epoch,
                             global_step=global_step,
-                            best_acc=best_acc,
+                            best_score=best_score,
                             **checkpoint_args,
                         ),
                     )
@@ -190,15 +203,18 @@ def train(cfg: DictConfig):
                     load_weights(model, path)
                 else:
                     log.warning("No best checkpoint; computing OOF from final weights")
-                accuracy = save_oof(
+                oof_scores = save_oof(
                     model,
                     data.data_val,
                     device,
+                    criterion=criterion,
+                    meter=meter,
+                    amp_dtype=dtype,
                     fold=cfg.data.fold,
                     batch_size=data.batch_size_per_device,
                     path=Path(cfg.paths.output_dir) / "oof.csv",
                 )
-                record("oof", {"acc": accuracy})
+                record("oof", oof_scores)
             training.close()  # Restore training flags and tear down data before testing.
 
         if cfg.test:
@@ -220,6 +236,7 @@ def train(cfg: DictConfig):
             "callbacks": callbacks,
             "logger": loggers,
             "device": device,
+            "criterion": criterion,
             "optimizer": optimizer,
             "scheduler": scheduler,
             "best_model_path": path,

@@ -11,7 +11,8 @@ log = pylogger.RankedLogger(__name__, rank_zero_only=True)
 def log_hyperparameters(cfg, model, loggers):
     cfg = OmegaConf.to_container(cfg)
     hparams = {}
-    hparams["model"] = cfg["model"]
+    for key in ("model", "optimizer", "scheduler", "loss", "metric"):
+        hparams[key] = cfg.get(key)
 
     # save number of model parameters
     hparams["model/params/total"] = sum(p.numel() for p in model.parameters())

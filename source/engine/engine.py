@@ -16,8 +16,8 @@ def _forward_batch(model, batch, criterion, device, amp_dtype, metrics):
     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
         logits = model(images)
         loss = criterion(logits, targets)
-    metrics.update(loss, logits.argmax(dim=1), targets)
-    return loss
+    metrics.update(loss, logits, targets)
+    return loss, logits, targets
 
 
 def train_one_epoch(
@@ -31,17 +31,18 @@ def train_one_epoch(
     amp_dtype=None,
     max_grad_norm=None,
     on_batch_end=None,
+    meter=ClassificationMetrics,
 ):
     """Train once over loader. An optional hook may request an early stop."""
     model.train()
     device = torch.device(device)
-    metrics = ClassificationMetrics(device)
+    metrics = meter(device)
     if scaler is None:
         scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
 
     for step, batch in enumerate(loader, start=1):
         optimizer.zero_grad(set_to_none=True)
-        loss = _forward_batch(model, batch, criterion, device, amp_dtype, metrics)
+        loss, _, _ = _forward_batch(model, batch, criterion, device, amp_dtype, metrics)
         scaler.scale(loss).backward()
         if max_grad_norm:
             scaler.unscale_(optimizer)
@@ -54,20 +55,56 @@ def train_one_epoch(
     return metrics.compute()
 
 
+def predictions_from_logits(logits):
+    """Shared output conversion for OOF and inference."""
+    return logits.float().softmax(dim=1)
+
+
 @torch.inference_mode()
-def valid_one_epoch(model, loader, criterion, device, *, amp_dtype=None):
-    """Evaluate one validation or test split without optimizer updates."""
+def valid_one_epoch(
+    model,
+    loader,
+    criterion,
+    device,
+    *,
+    amp_dtype=None,
+    meter=ClassificationMetrics,
+    return_predictions=False,
+    sync_dist=True,
+):
+    """Return scores, optionally with local predictions and targets in loader order."""
     model.eval()
     device = torch.device(device)
-    metrics = ClassificationMetrics(device)
-    # Different ranks may have different batch counts. Sync buffers once, not per forward.
+    metrics = meter(device)
+    # Rank-zero OOF uses the full dataset without any distributed collectives.
     if isinstance(model, DistributedDataParallel):
         model = model.module
-    if dist.is_initialized():
+    if sync_dist and dist.is_initialized():
         for buffer in model.buffers():
             dist.broadcast(buffer, 0)
 
+    predictions, labels = [], []
     for batch in loader:
-        _forward_batch(model, batch, criterion, device, amp_dtype, metrics)
+        _, logits, targets = _forward_batch(model, batch, criterion, device, amp_dtype, metrics)
+        if return_predictions:
+            predictions.append(predictions_from_logits(logits).cpu())
+            labels.append(targets.cpu())
 
-    return metrics.compute()
+    scores = metrics.compute(sync_dist=sync_dist)
+    if return_predictions:
+        return scores, torch.cat(predictions), torch.cat(labels)
+    return scores
+
+
+@torch.inference_mode()
+def predict_one_epoch(model, loader, device, *, amp_dtype=None):
+    """Predict without requiring labels or a loss function."""
+    model.eval()
+    device = torch.device(device)
+    outputs = []
+    for batch in loader:
+        inputs = batch if torch.is_tensor(batch) else batch[0]
+        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            logits = model(inputs.to(device, non_blocking=True))
+        outputs.append(predictions_from_logits(logits).cpu())
+    return torch.cat(outputs)

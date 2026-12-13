@@ -148,3 +148,33 @@ def test_validation_schedule(cfg_train, tiny_mnist, monkeypatch, stop_mid_epoch)
     assert calls == ([1, 2] if stop_mid_epoch else [1, 1, 2])
     assert objects["global_step"] == (2 if stop_mid_epoch else 4)
     assert {"val/acc_best", "train/loss", "test/acc"} <= metrics.keys()
+
+
+def test_validation_predictions_and_no_collectives(monkeypatch):
+    from source.engine import predict_one_epoch, valid_one_epoch
+
+    model = torch.nn.Sequential(torch.nn.BatchNorm1d(2), torch.nn.Linear(2, 2))
+    loader = [(torch.eye(2), torch.tensor([1, 0]))]
+    loss = torch.nn.CrossEntropyLoss()
+    expected = valid_one_epoch(model, loader, loss, "cpu")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    for name in ("broadcast", "all_reduce"):
+        monkeypatch.setattr(
+            torch.distributed, name, lambda *a: pytest.fail("Unexpected collective")
+        )
+    scores, predictions, targets = valid_one_epoch(
+        model, loader, loss, "cpu", sync_dist=False, return_predictions=True
+    )
+    assert scores == expected
+    torch.testing.assert_close(targets, loader[0][1])
+    torch.testing.assert_close(predictions, predict_one_epoch(model, loader, "cpu"))
+
+
+def test_csv_custom_metrics(tmp_path):
+    logger = CSVLogger(tmp_path)
+    logger.log_metrics({"epoch": 0, "train/loss": 0.2}, 1)
+    logger.log_metrics({"epoch": 0, "val/dice": 0.9}, 1)
+    logger.close()
+    with (tmp_path / "csv/metrics.csv").open() as f:
+        first, second = csv.DictReader(f)
+    assert first["train/loss"] == "0.2" and second["val/dice"] == "0.9"

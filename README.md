@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.3.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.4.0</h1>
 
 <div align="center">
 
@@ -9,12 +9,13 @@
 [![Hydra](https://img.shields.io/badge/Config-Hydra_1.3-89B8CD)](https://hydra.cc/)
 [![DDP](https://img.shields.io/badge/DDP-torchrun-EE4C2C)](source/engine/distributed.py)
 [![SwanLab](https://img.shields.io/badge/Tracking-SwanLab-635BFF)](configs/logger/swanlab.yaml)
+<br>
 [![Ruff](https://img.shields.io/badge/Code_style-Ruff-261230?logo=ruff)](https://docs.astral.sh/ruff/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-FAB040?logo=pre-commit)](.pre-commit-config.yaml)
-<br>
 [![Tests](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml)
 [![Code quality](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml)
 [![Coverage](https://codecov.io/gh/jermmy19998/pytorch_hydra_template/branch/main/graph/badge.svg)](https://codecov.io/gh/jermmy19998/pytorch_hydra_template)
+<br>
 [![MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/jermmy19998/pytorch_hydra_template/pulls)
 [![Contributors](https://img.shields.io/github/contributors/jermmy19998/pytorch_hydra_template)](https://github.com/jermmy19998/pytorch_hydra_template/graphs/contributors)
@@ -22,8 +23,6 @@
 </div>
 
 A native PyTorch + Hydra template for single-device training, distributed training and cross-validation. 🚀
-
-[Fork this repository](https://github.com/jermmy19998/pytorch_hydra_template/fork) to get started. [Suggestions and bug reports](https://github.com/jermmy19998/pytorch_hydra_template/issues) are welcome!
 
 > **Attribution:** This project is adapted from [ashleve/lightning-hydra-template](https://github.com/ashleve/lightning-hydra-template) and retains the upstream [MIT license and copyright notice](LICENSE). This native PyTorch version is maintained independently. Its releases are not upstream releases.
 
@@ -40,16 +39,17 @@ git clone https://github.com/jermmy19998/pytorch_hydra_template.git
 cd pytorch_hydra_template
 ```
 
-Use Python 3.11 or 3.12. On Windows, run these commands in PowerShell from the repository root. If your `.venv` already has the dependencies, run only the last two commands.
+All examples use Bash on Linux. Run them from the repository root with Python 3.11 or 3.12. If your environment is already set up, activate it and run the training commands.
 
-```powershell
-uv venv --python 3.12
-uv pip install -r requirements.txt
-.\.venv\Scripts\python.exe source/train.py debug=fdr
-.\.venv\Scripts\python.exe source/train.py trainer.max_epochs=1 logger=csv seed=0
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python source/train.py debug=fdr
+python source/train.py trainer.max_epochs=1 logger=csv seed=0
 ```
 
-Alternatively, run `python -m pip install -r requirements.txt` in an active virtual environment or create a Conda environment with `conda env create -f environment.yaml`. Dependencies and CLI entry points are defined in `pyproject.toml`. Install again after moving the package. The commands `train_command` and `inference_command` work outside the checkout and correspond to `source/train.py` and `source/Inference.py`. From the repository root, you can also use `python -m source.train` and `python -m source.Inference` (capital `I` on case-sensitive systems).
+Alternatively, create a Conda environment with `conda env create -f environment.yaml`. Dependencies and CLI entry points are defined in `pyproject.toml`. Install again after moving the package. The commands `train_command` and `inference_command` work outside the checkout and correspond to `source/train.py` and `source/Inference.py`. From the repository root, you can also use `python -m source.train` and `python -m source.Inference` (capital `I` on case-sensitive systems).
 
 The first run downloads MNIST into `data/`. The default configuration trains on CPU for 10 epochs with a batch size of 128 and an initial Adam learning rate of 0.001. To match earlier experiments, the data module combines all 70,000 examples and uses seed 42 to split them into 55,000 training, 5,000 validation, and 10,000 test examples. **This is not the official MNIST test split.** Do not compare scores directly with results on the official test set.
 
@@ -85,20 +85,28 @@ python source/train.py logger=swanlab logger.swanlab.mode=online
 
 ## Calling the epoch functions directly
 
-[engine.py](source/engine/engine.py) exposes two epoch functions. Move the model to your device and prepare the data loaders, loss function, and optimizer. You can then run the following loop without a `Trainer` object or Hydra:
+Run one CPU epoch on separate synthetic training and validation batches using [engine.py](source/engine/engine.py). No Hydra configuration or dataset download is needed.
 
-```python
+```bash
+python - <<'PY'
+import torch
 from source.engine import train_one_epoch, valid_one_epoch
 
-for epoch in range(num_epochs):
-    train_metrics = train_one_epoch(model, train_loader, criterion, optimizer, device)
-    val_metrics = valid_one_epoch(model, val_loader, criterion, device)
-    print(epoch, train_metrics, val_metrics)
+torch.manual_seed(42)
+device = torch.device("cpu")
+model = torch.nn.Linear(8, 3).to(device)
+optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+criterion = torch.nn.CrossEntropyLoss()
+train_loader = [(torch.randn(16, 8), torch.randint(3, (16,)))]
+val_loader = [(torch.randn(8, 8), torch.randint(3, (8,)))]
+print(train_one_epoch(model, train_loader, criterion, optimizer, device))
+print(valid_one_epoch(model, val_loader, criterion, device))
+PY
 ```
 
-Both functions return `{"loss": ..., "acc": ...}`. `valid_one_epoch` leaves weights unchanged and also handles the test split. These classification loops expect `(images, targets)` batches and a criterion that returns the mean batch loss.
+By default, both functions return `{"loss": ..., "acc": ...}`. `valid_one_epoch` leaves weights unchanged and also handles the test split. These classification loops expect `(images, targets)` batches and a criterion that returns the mean batch loss.
 
-In [train.py](source/train.py), `main()` handles CLI startup and `train(cfg)` runs the epoch loop, validation and early stopping. `with_folds` in [oof.py](source/utils/oof.py) runs selected folds sequentially and aggregates results. All folds in a DDP trial share one process group, but each gets a fresh model and optimizer. The same entry point applies batch limits, precision and timing for both validation and testing. The two epoch functions in [engine.py](source/engine/engine.py) share `_forward_batch` for device transfers, the forward pass, loss and metrics. Only `train_one_epoch` updates the model.
+In [train.py](source/train.py), `main()` handles CLI startup and `train(cfg)` runs the epoch loop, validation and early stopping. `with_folds` in [oof.py](source/utils/oof.py) schedules selected folds and aggregates results. All folds in a DDP trial share one process group, but each gets a fresh model and optimizer. The same entry point applies batch limits, precision and timing for both validation and testing. The two epoch functions in [engine.py](source/engine/engine.py) share `_forward_batch` for device transfers, the forward pass, loss and metrics. Only `train_one_epoch` updates the model.
 
 [builders.py](source/utils/builders.py) sets up the model, data and DDP; [precision.py](source/utils/precision.py) selects the AMP dtype. Batch limits and progress live in [utils.py](source/utils/utils.py), distributed metrics in [metrics.py](source/engine/metrics.py), and save/resume logic in [checkpoint.py](source/engine/checkpoint.py).
 
@@ -116,14 +124,13 @@ python source/train.py debug=profiler
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp_sim
 python source/train.py trainer=gpu +trainer.precision=16-mixed
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp
-python source/train.py trainer=mps
-python source/train.py -m model.optimizer.lr=0.001,0.003
+python source/train.py -m optimizer.lr=0.001,0.003
 python source/train.py -m hparams_search=mnist_optuna hydra.sweeper.n_trials=3
 ```
 
 GPU training requires compatible CUDA builds of PyTorch and torchvision. `torchrun` launches the distributed workers. CPU jobs use Gloo, and CUDA jobs prefer NCCL. The global batch size must be divisible by the total process count. `debug=fdr` runs one batch per stage without saving checkpoints or experiment metrics. `debug=profiler` reports stage timings.
 
-### Using torchrun in WSL
+### Using torchrun in Linux
 
 ```bash
 source .venv/bin/activate
@@ -144,41 +151,71 @@ Both `trainer=ddp` and `trainer=ddp_sim` default to `devices: auto`. Set the pro
 `data.fold=null` keeps the original split. Set a zero-based fold index to use [stratified folds](source/dataset/components/folds.py) instead of `train_val_test_split`. Five folds give 48,000 training and 12,000 validation examples per job. The official 10,000 test examples stay separate. Keep `data.fold_seed=42` fixed across folds; `seed` controls training randomness.
 
 ```bash
-# Single fold / 只训练第 2 折
-python source/train.py 'data.folds=[2]' test=false seed=42
+# Single fold on one GPU
+python source/train.py fold=2 trainer=gpu test=false seed=42
 
-# Selected folds / 从五折中选两折
-python source/train.py 'data.folds=[0,3]' data.num_folds=5 test=false seed=42
+# Selected folds, sequential by default
+python source/train.py fold=0,3 test=false seed=42
 
-# Complete five-fold run / 完整五折
-python source/train.py 'data.folds=[0,1,2,3,4]' test=false seed=42 logger=csv hydra.run.dir=logs/cv
+# One independent fold per visible GPU
+python source/train.py fold=0,3 parallel=true test=false seed=42
 
-# Two GPUs per fold / 每折两张 GPU
-torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp 'data.folds=[0,1,2,3,4]' test=false seed=42 logger=swanlab
+# All folds on two GPUs, with remaining folds queued
+CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true test=false seed=42 logger=csv hydra.run.dir=logs/cv
 
-# Evaluate one fold / 评估单折
-python source/train.py train=false test=true data.fold=0 ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
+# Two GPUs working together on each fold (DDP)
+torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp fold=all test=false seed=42
+
+# Evaluate one fold
+python source/train.py train=false test=true fold=0 ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
 ```
 
-Use `data.folds` for one experiment; reserve Hydra `-m` for separate experiments. Each fold starts with a new model, optimizer and loggers under `fold_<id>/`. DDP ranks train the same fold. `data.fold=2` still works and writes directly to the run directory. Do not combine it with `data.folds`. Resume one fold at a time with matching split settings. Use `test=false` to avoid evaluating the test set after each fold.
+`fold=0,3` is shorthand for `'data.folds=[0,3]'`. No quotes, brackets or `-m` are needed. `fold=all` uses `data.num_folds` (default: 5). Folds run sequentially by default, on CPU unless you select `trainer=gpu`.
+
+`parallel=true` uses visible CUDA GPUs automatically. Each GPU trains one independent fold at a time and picks up another when free. With one GPU the folds run sequentially. Each fold uses the full `data.batch_size` and has its own model, optimizer, logs and checkpoints under `fold_<id>/`. Do not combine this mode with `torchrun` or `trainer=ddp`: DDP trains the same fold across all GPUs.
+
+Legacy `data.fold=2` writes directly to the run directory. Do not combine it with `fold` or `data.folds`. Resume one fold at a time with matching split settings. Use `test=false` to avoid evaluating the test set after each fold.
 
 [OOF](source/utils/oof.py) runs the selected checkpoint (final weights if none was saved) on the entire held-out fold on rank zero, except in `fast_dev_run`. The combined `oof.csv` contains original training IDs, folds, targets, predictions and class probabilities. `cv_results.csv` lists fold accuracies and checkpoint paths. `cv_summary.json` reports mean and population standard deviation across folds, pooled sample accuracy and coverage. Partial runs have `complete: false`. Use a new output directory for each experiment.
+
+## Adapting to a new task
+
+The model handles the forward pass only. Replace `source/dataset/`, `source/models/` and their Hydra configs, then change only the files relevant to your task:
+
+| File | Responsibility | Configuration |
+|---|---|---|
+| [optimizer.py](source/engine/optimizer.py) | Trainable parameters, parameter groups and optimizer | `configs/optimizer/` |
+| [scheduler.py](source/engine/scheduler.py) | Learning-rate policy and stepping | `configs/scheduler/` |
+| [loss.py](source/engine/loss.py) | Build the loss on the target device | `configs/loss/` |
+| [metrics.py](source/engine/metrics.py) | Accumulate metrics from model outputs and targets, optionally across ranks | `configs/metric/` |
+| [engine.py](source/engine/engine.py) | Batch handling, training, validation and prediction conversion | `configs/trainer/` |
+
+`metric=accuracy` maximizes `val/acc` by default. `metric=loss` minimizes `val/loss`. Best scores, default early stopping, checkpoint selection and CV summaries follow `metric.monitor` and `metric.mode`. CSV columns expand automatically. `scheduler=plateau` independently tracks `scheduler.monitor` (default `val/loss`). Use `~scheduler` to disable scheduling.
+
+```bash
+python source/train.py optimizer=adamw optimizer.lr=0.0003 scheduler=cosine metric=loss loss.label_smoothing=0.1
+python source/train.py fold=0,3 test=false metric=loss logger=csv seed=42
+```
+
+On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., return_predictions=True, sync_dist=False)` directly to get scores, predictions and targets. It processes the full unsharded fold regardless of validation batch limits. `fast_dev_run` skips OOF. Normal validation and testing return scores only. Custom meters implement `update(loss, logits, targets)` and `compute(sync_dist=True)`; do not run collectives when `sync_dist=False`. `cv/mean` averages fold scores, not pooled nonlinear metrics such as AUC.
+
+`predict_one_epoch` and OOF share `predictions_from_logits`. The example still assumes single-label classification for splitting and probability export. For regression or segmentation, adapt splitting, inference inputs and export formats as needed.
 
 ## Single-model and ensemble inference
 
 [Inference.py](source/Inference.py) runs in one process. Select **one** of `cv_dir`, `ckpt_path`, or `ckpt_paths`. With `cv_dir`, it reads saved checkpoints from `cv_results.csv`, not a glob of every checkpoint. Use matching model settings. It averages softmax probabilities before choosing a class.
 
 ```bash
-# All recorded folds / 全部已训练折
+# All recorded folds
 python source/Inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
 
-# One or several folds / 单折或指定多折
+# One or several folds
 python source/Inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
 python source/Inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
 
-# Explicit checkpoints / 直接指定权重
+# Explicit checkpoints
 python source/Inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
-python source/Inference.py 'ckpt_paths=[a.ckpt,b.ckpt]' input_dir=images
+python source/Inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
 ```
 
 Without `input_dir`, inference uses official MNIST test images. A directory is scanned recursively; each image is converted to 28×28 grayscale and normalized like MNIST. `predictions.csv` contains the relative filename or test index, predicted class and probabilities.
@@ -213,9 +250,9 @@ Older checkpoints may work for evaluation if `weights_only=True` can load them a
 | Logging and hyperparameters | [loggers.py](source/engine/loggers.py) and [logging_utils.py](source/utils/logging_utils.py). The entry points close loggers via `ExitStack`. |
 | `seed_everything`, DDP, rank-zero logging | [seed.py](source/utils/seed.py), [distributed.py](source/engine/distributed.py) and [pylogger.py](source/utils/pylogger.py) |
 
-The [network component](source/models/components/simple_dense_net.py) defines the layers. [model.py](source/models/model.py) defines the task and optimizers. The [data component](source/dataset/components/transforms.py) handles image preprocessing, while the data module downloads, splits, and loads the dataset.
+The [network component](source/models/components/simple_dense_net.py) defines the layers. [model.py](source/models/model.py) defines only the model architecture. The [data component](source/dataset/components/transforms.py) handles image preprocessing, while the data module downloads, splits, and loads the dataset.
 
-This template implements the features used by the example, not a full compatibility layer. For a new task, update `source/dataset` and `source/models`, then adjust `configs/data` and `configs/model`. For tasks other than classification, also change metric aggregation and CSV fields. Each `_target_` points to an importable local class or PyTorch object.
+This template implements the features used by the example, not a full compatibility layer. For a new task, update `source/dataset` and `source/models`, then adjust `configs/data` and `configs/model`. Each `_target_` points to an importable local class or PyTorch object.
 
 ## Verification
 
@@ -232,6 +269,7 @@ Migration references: [API index](https://lightning.ai/docs/pytorch/stable/optio
 
 ## Version history
 
+- **v0.4.0**: Separate optimizer, scheduler, loss and metric configs. OOF uses `valid_one_epoch` directly. Use `fold=0,3` or `fold=all` with `parallel=true` for one fold per visible GPU. Move `model.optimizer`, `model.scheduler` and `model.compile` in custom YAML to `optimizer`, `scheduler` and `trainer.compile`.
 - **v0.3.0**: Moved `src` to `source`, simplified training, and added single/multi-fold runs, OOF, ensemble inference and SwanLab. Replace the standalone evaluation command with `python source/train.py train=false test=true ckpt_path=...`.
 - **v0.2.1**: Added upstream attribution, migration notes, clone commands, and Python package metadata. Retained the local engine and configuration from v0.2.0.
 - **v0.2.0 (local development)**: Migrated training, evaluation, logging, callbacks, and single-node distributed execution to native PyTorch while retaining the Hydra entry points.

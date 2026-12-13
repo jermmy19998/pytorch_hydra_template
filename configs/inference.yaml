@@ -20,8 +20,8 @@ output_file: ${paths.output_dir}/predictions.csv
 hydra:
   help:
     header: |
-      MNIST inference | 单模型与多折集成推理
+      MNIST inference with a single model or a fold ensemble
       python source/Inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
       python source/Inference.py ckpt_path=model.ckpt input_dir=images
       python source/Inference.py 'ckpt_paths=[fold0.ckpt,fold1.ckpt]' input_dir=images
-      Omit input_dir to predict the official MNIST test images. | 默认使用官方 MNIST 测试图像
+      Omit input_dir to predict the official MNIST test images.

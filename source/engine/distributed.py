@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from contextvars import ContextVar
 from datetime import timedelta
 from functools import wraps
@@ -10,6 +11,8 @@ from itertools import count
 import torch
 from omegaconf import OmegaConf
 from torch import distributed as dist
+
+from source.dataset.components.folds import fold_overrides
 
 _TIMEOUT = timedelta(minutes=10)
 _session = ContextVar("torchrun_session", default=None)
@@ -56,6 +59,16 @@ def distributed_cli(main, *, worker):
 
     @wraps(main)
     def entry(*args, **kwargs):
+        # Accept pre-migration CLI overrides without passing training options to the model.
+        overrides = fold_overrides(sys.argv[1:])
+        sys.argv[1:] = [
+            a.removeprefix("model.")
+            if a.startswith(("model.optimizer.", "model.scheduler."))
+            else a.replace("model.compile=", "trainer.compile=", 1)
+            if a.startswith("model.compile=")
+            else a
+            for a in overrides
+        ]
         if int(os.environ.get("WORLD_SIZE", "1")) == 1:
             return main(*args, **kwargs)
         # Use torchrun's env:// store before choosing the backend from the Hydra config.
@@ -85,9 +98,25 @@ def launch(cfg, execute):
     if session is None:
         return execute(cfg)
 
+    if cfg.get("parallel"):
+        raise ValueError("Use python, not torchrun, for parallel=true")
     store, size, jobs = session
     # Omit logger settings and Hydra internals. Workers use rank zero's resolved paths.
-    keys = ("model", "data", "trainer", "callbacks", "paths", "train", "test", "seed", "ckpt_path")
+    keys = (
+        "optimizer",
+        "scheduler",
+        "loss",
+        "metric",
+        "model",
+        "data",
+        "trainer",
+        "callbacks",
+        "paths",
+        "train",
+        "test",
+        "seed",
+        "ckpt_path",
+    )
     payload = json.dumps(
         {
             key: OmegaConf.to_container(cfg[key], resolve=True)

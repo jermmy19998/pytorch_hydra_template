@@ -114,3 +114,95 @@ def test_bad_folds(cfg_train, folds):
     cfg_train.data.folds = folds
     with pytest.raises(ValueError):
         selected_folds(cfg_train)
+
+
+def test_fold_shorthand(cfg_train):
+    from source.dataset.components.folds import fold_overrides
+
+    assert fold_overrides(["fold=2"]) == ["data.folds=[2]"]
+    assert fold_overrides(["fold=0,3", "seed=42"]) == ["data.folds=[0,3]", "seed=42"]
+    assert fold_overrides(["fold=all"]) == ["data.folds=all"]
+    assert fold_overrides(["-m", "seed=1,2"]) == ["-m", "seed=1,2"]
+    with pytest.raises(ValueError):
+        fold_overrides(["fold=0,3", "data.folds=[0]"])
+    with pytest.raises(ValueError):
+        fold_overrides(["fold=0,,2"])
+    cfg_train.data.folds = "all"
+    cfg_train.data.num_folds = 3
+    assert selected_folds(cfg_train) == [0, 1, 2]
+
+
+def test_gpu_selection(cfg_train, monkeypatch):
+    from source.utils.parallel import fold_devices
+
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    assert fold_devices(cfg_train, [3, 0, 1]) == ["3", "1"]
+    assert fold_devices(cfg_train, [2]) == ["3"]
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    with pytest.raises(ValueError, match="CUDA"):
+        fold_devices(cfg_train, [0, 1])
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    with pytest.raises(ValueError, match="DDP"):
+        fold_devices(cfg_train, [0, 1])
+
+
+def test_parallel_fold_pool(cfg_train, tiny_mnist, tmp_path, monkeypatch):
+    """Exercise the real spawn pool on CPU, including a third queued fold."""
+    from source.utils import parallel
+
+    configure(cfg_train, tiny_mnist, [2, 0, 1])
+    cfg_train.data.num_folds = 3
+    cfg_train.parallel = True
+    monkeypatch.setattr(parallel, "fold_devices", lambda *_: ["0", "1"])
+    spawn = parallel.parallel_folds
+
+    def cpu_pool(jobs, devices):
+        for job in jobs:
+            assert job.trainer.accelerator == "gpu"
+            job.trainer.accelerator = "cpu"
+        return spawn(jobs, devices)
+
+    monkeypatch.setattr(parallel, "parallel_folds", cpu_pool)
+    metrics, objects = train(cfg_train)
+    assert list(objects["folds"]) == [2, 0, 1]
+    assert len(rows(tmp_path / "oof.csv")) == 32
+    assert json.loads((tmp_path / "cv_summary.json").read_text())["complete"]
+    assert "oof/acc" in metrics
+    for fold in [2, 0, 1]:
+        assert (tmp_path / f"fold_{fold}/checkpoints/last.ckpt").is_file()
+
+
+def test_oof_calls_validation_on_full_fold(cfg_train, tiny_mnist, tmp_path, monkeypatch):
+    from source import engine
+
+    configure(cfg_train, tiny_mnist, [0])
+    cfg_train.data.batch_size = 4
+    cfg_train.trainer.limit_val_batches = 1
+    cfg_train.metric.monitor = "val/loss"
+    cfg_train.metric.mode = "min"
+    calls = []
+    original = engine.valid_one_epoch
+
+    def validate(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(kwargs.get("return_predictions", False))
+        if calls[-1]:
+            assert kwargs["sync_dist"] is False
+            scores, predictions, targets = result
+            assert len(targets) == len(predictions) == 7
+            scores["custom"] = 0.75
+        return result
+
+    monkeypatch.setattr(engine, "valid_one_epoch", validate)
+    metrics, objects = train(cfg_train)
+    assert calls == [False, True]
+    assert metrics["oof/custom"].item() == 0.75
+    assert metrics["cv/mean"] == metrics["oof/loss"]
+    assert metrics["val/loss_best"] == metrics["val/loss"]
+    state = torch.load(objects["best_model_path"], map_location="cpu", weights_only=True)
+    assert state["monitor"] == "val/loss" and state["mode"] == "min"
+    assert state["best_score"] == pytest.approx(metrics["val/loss"].item())
+    assert len(rows(tmp_path / "oof.csv")) == 7
+    assert rows(tmp_path / "cv_results.csv")[0]["oof/custom"] == "0.75"
