@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
+import torch
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, open_dict
 
@@ -97,7 +98,11 @@ def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
         assert len(rows) == (5 if stage == "train" else 1)
         results.append(rows[-1]["test/acc"])
     assert results[0] and results[0] == results[1]
-    assert (tmp_path / "train/checkpoints/last.ckpt").is_file()
+    state = torch.load(
+        tmp_path / "train/checkpoints/last.ckpt", map_location="cpu", weights_only=True
+    )
+    assert len(state["rank_rng"]) == 2
+    assert not torch.equal(state["rank_rng"][0]["rng"], state["rank_rng"][1]["rng"])
 
 
 @pytest.mark.slow

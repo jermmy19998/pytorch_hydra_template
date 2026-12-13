@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.4.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.5.0</h1>
 
 <div align="center">
 
@@ -8,14 +8,17 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
 [![Hydra](https://img.shields.io/badge/Config-Hydra_1.3-89B8CD)](https://hydra.cc/)
 [![DDP](https://img.shields.io/badge/DDP-torchrun-EE4C2C)](source/engine/distributed.py)
-[![SwanLab](https://img.shields.io/badge/Tracking-SwanLab-635BFF)](configs/logger/swanlab.yaml)
-<br>
 [![Ruff](https://img.shields.io/badge/Code_style-Ruff-261230?logo=ruff)](https://docs.astral.sh/ruff/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-FAB040?logo=pre-commit)](.pre-commit-config.yaml)
+<br>
+
+<a href="configs/logger/wandb.yaml"><img src="docs/assets/wandb.svg" height="36" alt="Weights &amp; Biases"></a>&nbsp;&nbsp;
+<a href="configs/logger/swanlab.yaml"><img src="docs/assets/swanlab.svg" height="36" alt="SwanLab"></a>&nbsp;&nbsp;
+<a href="configs/analyze.yaml"><img src="docs/assets/fiftyone.png" height="36" alt="FiftyOne"></a>
+
 [![Tests](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml)
 [![Code quality](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml)
 [![Coverage](https://codecov.io/gh/jermmy19998/pytorch_hydra_template/branch/main/graph/badge.svg)](https://codecov.io/gh/jermmy19998/pytorch_hydra_template)
-<br>
 [![MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/jermmy19998/pytorch_hydra_template/pulls)
 [![Contributors](https://img.shields.io/github/contributors/jermmy19998/pytorch_hydra_template)](https://github.com/jermmy19998/pytorch_hydra_template/graphs/contributors)
@@ -49,7 +52,7 @@ python source/train.py debug=fdr
 python source/train.py trainer.max_epochs=1 logger=csv seed=0
 ```
 
-也可用 `conda env create -f environment.yaml` 创建环境。依赖及命令入口统一定义在 `pyproject.toml`。安装后（包括目录迁移后重新安装），在虚拟环境中可从仓库外运行 `train_command` 和 `inference_command`，分别对应 `source/train.py` 和 `source/Inference.py`。在仓库根目录也可以用 `python -m source.train` 和 `python -m source.Inference`。Linux 下注意 `Inference` 首字母大写。
+也可用 `conda env create -f environment.yaml` 创建环境。依赖及命令入口统一定义在 `pyproject.toml`。安装后（包括目录迁移后重新安装），在虚拟环境中可从仓库外运行 `train_command` 和 `inference_command`，分别对应 `source/train.py` 和 `source/inference.py`。在仓库根目录也可以用 `python -m source.train` 和 `python -m source.inference`。
 
 首次运行会下载 MNIST 至 `data/`。默认在 CPU 上训练 10 轮，batch size 为 128，Adam 初始学习率为 0.001。为保持旧实验可比性，仍按种子 42 合并并重新划分 70,000 个样本（55,000 / 5,000 / 10,000）。**这不是 MNIST 官方测试划分**，不应与官方测试集结果直接比较。
 
@@ -59,13 +62,58 @@ python source/train.py trainer.max_epochs=1 logger=csv seed=0
 
 ```bash
 python source/train.py --help
-python source/Inference.py --help
+python source/inference.py --help
 python source/train.py --cfg job trainer=ddp logger=swanlab
 python source/train.py --hydra-help
 torchrun --help
 ```
 
 `--cfg job` 只打印合并后的任务配置，适合在训练前检查参数。`--hydra-help` 查看 Hydra 的参数，`torchrun --help` 查看进程启动选项。
+
+## 查找和复现实验
+
+默认目录名包含时间、模型和指标的**配置名**、种子、学习率与批大小。`logger=csv,swanlab` 不用引号，同时写入 CSV 和 SwanLab。使用 `-m` 时逗号仍表示 Hydra 扫参。SwanLab 默认离线，实验名与运行名一致，多折时附加折号。`logger.swanlab.name` 只覆盖显示名。
+
+```bash
+python -m pip install -e ".[swanlab]"
+export PYTHONHASHSEED=42 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1
+python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.deterministic=true
+```
+
+训练默认 `seed=42`，可用 `seed=null` 关闭。普通划分 `data.split_seed`、交叉验证划分 `data.fold_seed` 独立设置，默认都是 42。`trainer.deterministic=true` 强制使用确定性算法并关闭 cuDNN benchmark；不支持的操作可能报错，训练也可能变慢。环境变量应在启动 Python 前设置。
+
+每次实验请使用新目录。每次保存权重时，运行目录或各折目录下的 `run.json` 会记录最佳权重、最后一轮权重和 `repro/<snapshot_id>.zip` 路径。原生检查点的 `run`、CSV 超参数和 SwanLab 配置中都有同一个快照 ID。正常训练（不含 `fast_dev_run`）会保存当时的 `source/**/*.py`、YAML 配置（排除 `configs/local`）、解析后的配置、依赖版本、可用的 Git 提交号、运行环境和文件哈希。即使在同名文件中改模型或指标且尚未提交，快照仍会保存这次修改。解析后的配置可能含敏感信息，请勿直接公开快照。
+
+替换下面的 `YOUR_RUN_ID`，多折时再追加 `/fold_0` 等折目录。只解压可信快照，使用相同环境与原始数据。重建环境时对照 `requirements.lock` 和 `manifest.json`。复现默认只写 CSV，结果保存到新目录。
+
+```bash
+run=logs/train/runs/YOUR_RUN_ID
+cat "$run/run.json"
+archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$run/run.json")
+work=$(mktemp -d)
+python -m zipfile -e "$archive" "$work"
+cd "$work"
+cat manifest.json
+python source/train.py --config-name replay
+```
+
+DDP 请使用原来的 `torchrun` 进程数。数据移动后覆盖 `data.data_dir`；续训实验还需保留起始权重，必要时覆盖 `ckpt_path`。复现会检查进程数、起始权重哈希及 MNIST 数据和划分哈希。自定义数据集需实现 `fingerprint()`。快照不包含数据集、外部代码和权重，请单独备份。更换设备、软件环境或不设种子时，不保证逐位一致。旧实验无法自动补回历史源码。
+
+## 导出权重和部署模型
+
+训练默认保存完整 `.ckpt`，只有完整检查点能续训。`.pt` 和 `.pth` 导出纯参数字典，`.torchscript` 用于兼容已有部署，`.onnx` 导出支持动态批大小的推理图。导出器会用批大小 1 和 2 对比 ONNX 与 PyTorch 输出。输入为单个浮点张量，输出为原始 logits，预处理在模型外完成。只有 ONNX 需要额外安装依赖。
+
+```bash
+python -m pip install -e ".[onnx]"
+python source/export.py --help
+ckpt=logs/train/runs/YOUR_RUN_ID/checkpoints/last.ckpt
+python source/export.py "$ckpt" model.pt
+python source/export.py "$ckpt" model.pth
+python source/export.py "$ckpt" model.torchscript
+python source/export.py "$ckpt" model.onnx --shape 1 28 28
+```
+
+需要最佳模型时，把 `last.ckpt` 换成 `run.json` 中的 `best_model_path`。默认架构为 MNIST。模型改过时，请在快照解压目录中运行当时的 `source/export.py`，附加 `--config resolved.yaml`，并使用权重绝对路径。`--shape` 不包含批大小。导出器拒绝覆盖已有文件。安装后的快捷命令是 `export_command`。
 
 ## SwanLab 实验记录
 
@@ -76,7 +124,7 @@ python -m pip install -e ".[swanlab]"
 python source/train.py logger=swanlab logger.swanlab.project=mnist logger.swanlab.name=baseline trainer.max_epochs=1
 ```
 
-每次运行的 `swanlog/` 目录保存超参数和指标，默认位置为 `logs/train/runs/<时间>/swanlog/`。DDP 只在全局 rank 0 创建一个实验。`debug=fdr` 会禁用日志，检查 SwanLab 请用上面的单轮训练命令。若要同步到云端，请先登录并显式选择在线模式：
+每次运行的 `swanlog/` 目录保存超参数和指标，默认位置为 `logs/train/runs/<run_id>/swanlog/`。DDP 只在全局 rank 0 创建一个实验。`debug=fdr` 会禁用日志，检查 SwanLab 请用上面的单轮训练命令。若要同步到云端，请先登录并显式选择在线模式：
 
 ```bash
 swanlab login
@@ -178,6 +226,41 @@ python source/train.py train=false test=true fold=0 ckpt_path=logs/cv/fold_0/che
 
 [OOF](source/utils/oof.py) 在主进程上使用选中的最佳权重重新预测该折完整验证集，没有保存最佳权重时用最后的模型，`fast_dev_run` 跳过。合并的 `oof.csv` 包含原始训练样本编号、折号、标签、预测类别和各类概率。`cv_results.csv` 记录各折准确率和权重路径，`cv_summary.json` 记录折均值、总体标准差、按样本计算的整体准确率和覆盖情况。只跑部分折会标记 `complete: false`。重复实验请换输出目录。
 
+## FiftyOne 样本分析
+
+[分析入口](source/analyze.py) 独立于训练。默认在本机 5151 端口启动临时 FiftyOne 数据集。只需报告时追加 `launch=false`，常规 CSV 分析和 PCA 无需安装 FiftyOne。安装后的命令为 `analyze_command`。请将示例目录替换为实际实验目录。
+
+```bash
+python -m pip install -e ".[fiftyone]"
+python source/analyze.py --help
+python source/analyze.py mode=dataset
+python source/analyze.py mode=oof cv_dir=logs/cv
+python source/analyze.py mode=errors cv_dir=logs/cv/fold_0 confidence=0.95
+python source/analyze.py mode=mistakes cv_dir=logs/cv
+python source/analyze.py mode=hardness cv_dir=logs/cv
+python source/analyze.py mode=compare runs=logs/a,logs/b
+python source/analyze.py mode=duplicates
+python source/analyze.py mode=leakage data.num_folds=5 data.fold_seed=42
+python source/analyze.py mode=leakage manifest=images.csv launch=false
+python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt similarity=0.995
+python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt method=umap
+```
+
+默认输出到 `logs/analyze/runs/`：`samples.csv` 保存筛选后的样本和可用的各折快照 ID，`summary.json` 保存数量、完整输入集的准确率与混淆矩阵（行是真实类别，列是预测类别）。没有匹配样本时不会启动界面。分析不会修改原始标签。
+
+- `oof` 支持交叉验证根目录或单折目录中的 `oof.csv`。`errors` 按错误预测置信度排序，`mistakes` 按 `1 - P(target)` 排查疑似错标，`hardness` 按预测熵筛选困难样本。排序只供人工复核，不代表标签一定错误。
+- `compare` 仅展示模型预测不一致的样本，要求样本 ID、标签、折号、类别数和已有的数据指纹一致。界面中的 `pred_1`、`pred_2` 等按命令输入顺序排列。
+- 默认使用 MNIST 官方训练集，在 `data/analysis_cache` 缓存原图。自定义图片传入 `manifest=images.csv`，使用非负整数 ID 和类别编号，路径相对 CSV 文件。泄漏检查必须提供 `fold`，可选 `group_id` 用于检查同一主体跨折。
+
+```csv
+sample_id,filepath,target,fold,group_id
+0,images/a.png,1,0,subject_01
+1,images/b.png,0,1,subject_02
+```
+
+- `duplicates` 检查 RGB 像素完全相同的图片，`leakage` 检查跨折重复图片和主体。MNIST 要指定与训练时一致的折数和划分种子。可选 `similarity` 配合一个固定权重，按余弦相似度检查最近邻，耗时随样本数平方增长，候选结果需人工核实。
+- `embeddings` 将样本 ID、特征、二维坐标写入 `features.npz`，支持 `method=pca`、`tsne` 或 `umap`。[特征提取](source/analysis/embeddings.py) 默认按 MNIST 预处理并取最后一个线性层的输入。更换任务时应适配预处理、特征层和模型配置。
+
 ## 迁移到新任务
 
 模型只负责前向传播。替换 `source/dataset/`、`source/models/` 和对应的 Hydra 配置后，按需修改下列文件：
@@ -203,28 +286,28 @@ OOF 在主进程加载最佳权重后直接调用 `valid_one_epoch(..., return_p
 
 ## 单模型与多折集成推理
 
-[Inference.py](source/Inference.py) 使用单进程。`cv_dir`、`ckpt_path`、`ckpt_paths` **三选一**。指定 `cv_dir` 时按 `cv_results.csv` 中记录的权重推理，不会把同一折的最佳权重和最后一轮重复计入。模型结构要与训练时一致。集成时先平均各模型的 softmax 概率，再选概率最大的类别。
+[inference.py](source/inference.py) 使用单进程。`cv_dir`、`ckpt_path`、`ckpt_paths` **三选一**。指定 `cv_dir` 时按 `cv_results.csv` 中记录的权重推理，不会把同一折的最佳权重和最后一轮重复计入。模型结构要与训练时一致。集成时先平均各模型的 softmax 概率，再选概率最大的类别。
 
 ```bash
 # All recorded folds
-python source/Inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
+python source/inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
 
 # One or several folds
-python source/Inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
-python source/Inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
 
 # Explicit checkpoints
-python source/Inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
-python source/Inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
+python source/inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
+python source/inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
 ```
 
 不传 `input_dir` 时使用官方 MNIST 测试图像。传入目录时递归读取图片，转为 28×28 灰度图并按 MNIST 归一化。`predictions.csv` 包含相对文件名或测试集编号、预测类别和各类概率。
 
 ## 保存、续训与测试
 
-`train=false test=true` 只加载已有权重计算测试指标，不创建优化器；必须提供 `ckpt_path`。需要导出预测概率时使用 `Inference.py`。
+`train=false test=true` 只加载已有权重计算测试指标，不创建优化器；必须提供 `ckpt_path`。需要导出预测概率时使用 `inference.py`。
 
-默认输出在 `logs/train/runs/<时间>/`。检查点位于 `checkpoints/`，其中 `last.ckpt` 是最后一轮，`epoch_*.ckpt` 按 `val/acc` 保留最佳轮次。训练后自动以最佳权重测试。无检查点回调时使用当前权重。
+默认输出在 `logs/train/runs/<run_id>/`。检查点位于 `checkpoints/`，其中 `last.ckpt` 是最后一轮，`epoch_*.ckpt` 按 `val/acc` 保留最佳轮次。训练后自动以最佳权重测试。无检查点回调时使用当前权重。
 
 ```bash
 python source/train.py trainer.max_epochs=1 hydra.run.dir=logs/example
@@ -265,9 +348,16 @@ ruff format --check .
 
 迁移参考：[API 索引](https://lightning.ai/docs/pytorch/stable/optional-api/api)、[Trainer](https://lightning.ai/docs/pytorch/stable/common/trainer.html)、[模型](https://lightning.ai/docs/pytorch/stable/common/lightning_module.html)、[数据](https://lightning.ai/docs/pytorch/stable/data/datamodule.html)、[检查点](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.ModelCheckpoint.html)、[早停](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.EarlyStopping.html)、[日志](https://lightning.ai/docs/pytorch/stable/extensions/logging.html)。
 
-## 版本记录
+## Citation
 
-- **v0.4.0**：独立配置优化器、调度器、损失和指标。OOF 直接调用 `valid_one_epoch`。使用 `fold=0,3` 或 `fold=all`，配合 `parallel=true` 让各 GPU 独立训练不同折。自定义 YAML 中的 `model.optimizer`、`model.scheduler` 和 `model.compile` 分别迁移到 `optimizer`、`scheduler` 和 `trainer.compile`。
-- **v0.3.0**：包名从 `src` 迁移到 `source`，简化训练循环，新增单折和多折训练、OOF、集成推理及 SwanLab。移除独立评估入口，改用 `python source/train.py train=false test=true ckpt_path=...`。
-- **v0.2.1**：补充上游来源、迁移说明、克隆命令与 Python 包元数据。训练引擎和配置沿用 v0.2.0 的本地实现。
-- **v0.2.0（本地开发版）**：将训练、评估、日志、回调和单机分布式执行迁移到原生 PyTorch，保留 Hydra 配置入口。
+如果你的研究使用了这个原生 PyTorch 模板，请引用实际使用的版本：
+
+```bibtex
+@software{seeingtimes2026pytorchhydra,
+  author  = {{SeeingTimes}},
+  title   = {{PyTorch Hydra Template}},
+  year    = {2026},
+  version = {0.5.0},
+  url     = {https://github.com/jermmy19998/pytorch_hydra_template}
+}
+```

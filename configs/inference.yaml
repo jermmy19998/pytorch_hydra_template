@@ -21,7 +21,7 @@ hydra:
   help:
     header: |
       MNIST inference with a single model or a fold ensemble
-      python source/Inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
-      python source/Inference.py ckpt_path=model.ckpt input_dir=images
-      python source/Inference.py 'ckpt_paths=[fold0.ckpt,fold1.ckpt]' input_dir=images
+      python source/inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
+      python source/inference.py ckpt_path=model.ckpt input_dir=images
+      python source/inference.py 'ckpt_paths=[fold0.ckpt,fold1.ckpt]' input_dir=images
       Omit input_dir to predict the official MNIST test images.

@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.4.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.5.0</h1>
 
 <div align="center">
 
@@ -8,14 +8,17 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
 [![Hydra](https://img.shields.io/badge/Config-Hydra_1.3-89B8CD)](https://hydra.cc/)
 [![DDP](https://img.shields.io/badge/DDP-torchrun-EE4C2C)](source/engine/distributed.py)
-[![SwanLab](https://img.shields.io/badge/Tracking-SwanLab-635BFF)](configs/logger/swanlab.yaml)
-<br>
 [![Ruff](https://img.shields.io/badge/Code_style-Ruff-261230?logo=ruff)](https://docs.astral.sh/ruff/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-FAB040?logo=pre-commit)](.pre-commit-config.yaml)
+<br>
+
+<a href="configs/logger/wandb.yaml"><img src="docs/assets/wandb.svg" height="36" alt="Weights &amp; Biases"></a>&nbsp;&nbsp;
+<a href="configs/logger/swanlab.yaml"><img src="docs/assets/swanlab.svg" height="36" alt="SwanLab"></a>&nbsp;&nbsp;
+<a href="configs/analyze.yaml"><img src="docs/assets/fiftyone.png" height="36" alt="FiftyOne"></a>
+
 [![Tests](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml)
 [![Code quality](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/code-quality-main.yaml)
 [![Coverage](https://codecov.io/gh/jermmy19998/pytorch_hydra_template/branch/main/graph/badge.svg)](https://codecov.io/gh/jermmy19998/pytorch_hydra_template)
-<br>
 [![MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/jermmy19998/pytorch_hydra_template/pulls)
 [![Contributors](https://img.shields.io/github/contributors/jermmy19998/pytorch_hydra_template)](https://github.com/jermmy19998/pytorch_hydra_template/graphs/contributors)
@@ -49,7 +52,7 @@ python source/train.py debug=fdr
 python source/train.py trainer.max_epochs=1 logger=csv seed=0
 ```
 
-Alternatively, create a Conda environment with `conda env create -f environment.yaml`. Dependencies and CLI entry points are defined in `pyproject.toml`. Install again after moving the package. The commands `train_command` and `inference_command` work outside the checkout and correspond to `source/train.py` and `source/Inference.py`. From the repository root, you can also use `python -m source.train` and `python -m source.Inference` (capital `I` on case-sensitive systems).
+Alternatively, create a Conda environment with `conda env create -f environment.yaml`. Dependencies and CLI entry points are defined in `pyproject.toml`. Install again after moving the package. The commands `train_command` and `inference_command` work outside the checkout and correspond to `source/train.py` and `source/inference.py`. From the repository root, you can also use `python -m source.train` and `python -m source.inference`.
 
 The first run downloads MNIST into `data/`. The default configuration trains on CPU for 10 epochs with a batch size of 128 and an initial Adam learning rate of 0.001. To match earlier experiments, the data module combines all 70,000 examples and uses seed 42 to split them into 55,000 training, 5,000 validation, and 10,000 test examples. **This is not the official MNIST test split.** Do not compare scores directly with results on the official test set.
 
@@ -59,13 +62,58 @@ Both entry points accept `-h` and `--help`. Help lists examples, available confi
 
 ```bash
 python source/train.py --help
-python source/Inference.py --help
+python source/inference.py --help
 python source/train.py --cfg job trainer=ddp logger=swanlab
 python source/train.py --hydra-help
 torchrun --help
 ```
 
 Use `--cfg job` to preview the composed configuration before training, `--hydra-help` for Hydra flags, and `torchrun --help` for process launch options.
+
+## Finding and reproducing an experiment
+
+The directory name includes the timestamp, model and metric **config names**, seed, learning rate and batch size. `logger=csv,swanlab` enables both loggers without quotes. With `-m`, commas still mean a Hydra sweep. SwanLab defaults to offline mode and uses the run name plus a fold suffix when applicable. A custom `logger.swanlab.name` only changes the display name.
+
+```bash
+python -m pip install -e ".[swanlab]"
+export PYTHONHASHSEED=42 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1
+python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.deterministic=true
+```
+
+Training defaults to `seed=42` (`seed=null` opts out). `data.split_seed` and `data.fold_seed` independently default to 42. `trainer.deterministic=true` enforces deterministic algorithms and disables cuDNN benchmarking; unsupported operations can fail. Set the environment before Python starts. Strict mode is optional and can slow training.
+
+Use a fresh directory for each run. For each saved run or fold, `run.json` points to the best checkpoint, last checkpoint and `repro/<snapshot_id>.zip`. The native checkpoint's `run` metadata, CSV hyperparameters and SwanLab config share that snapshot ID. Non-debug training captures the working `source/**/*.py`, YAML configs (except `configs/local`), resolved settings, package versions, Git revision when available, runtime details and file hashes. A change inside the same model or metric file is captured even before a commit. Treat archives as private: resolved configuration may contain sensitive values.
+
+To replay, replace `YOUR_RUN_ID` (append `/fold_0` for a fold). Use a trusted archive, the same environment and original data. Check `requirements.lock` and `manifest.json` when recreating an environment. The replay uses CSV only and a fresh output directory.
+
+```bash
+run=logs/train/runs/YOUR_RUN_ID
+cat "$run/run.json"
+archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$run/run.json")
+work=$(mktemp -d)
+python -m zipfile -e "$archive" "$work"
+cd "$work"
+cat manifest.json
+python source/train.py --config-name replay
+```
+
+For DDP, use the original `torchrun` process count. When moving data, override `data.data_dir`; for a resumed run also preserve the input checkpoint and override `ckpt_path` if needed. Replay checks world size, the parent checkpoint hash and the MNIST data/split hash. Implement `fingerprint()` for custom datasets. The archive does not contain datasets, external code or weights. Back those up separately. A different device, software stack or unseeded run may not reproduce bit for bit. Older runs have no retroactive snapshot.
+
+## Exporting weights and deployment models
+
+Training writes `.ckpt` (full state by default). Only a full checkpoint supports resume. `.pt` and `.pth` export plain state dictionaries, `.torchscript` is a scripted module for legacy consumers, and `.onnx` is a dynamic-batch inference graph. The exporter checks ONNX outputs against PyTorch at batch sizes 1 and 2. It takes a single float input and returns raw logits; preprocessing is external. Only ONNX needs the optional extra.
+
+```bash
+python -m pip install -e ".[onnx]"
+python source/export.py --help
+ckpt=logs/train/runs/YOUR_RUN_ID/checkpoints/last.ckpt
+python source/export.py "$ckpt" model.pt
+python source/export.py "$ckpt" model.pth
+python source/export.py "$ckpt" model.torchscript
+python source/export.py "$ckpt" model.onnx --shape 1 28 28
+```
+
+Use `best_model_path` from `run.json` instead of `last.ckpt` for the best model. Default architecture: MNIST. For changed architectures, run the archived `source/export.py` with `--config resolved.yaml` from the extracted directory and an absolute checkpoint path. `--shape` excludes the batch dimension. Existing outputs are never intentionally overwritten. The installed shortcut is `export_command`.
 
 ## Tracking experiments with SwanLab
 
@@ -76,7 +124,7 @@ python -m pip install -e ".[swanlab]"
 python source/train.py logger=swanlab logger.swanlab.project=mnist logger.swanlab.name=baseline trainer.max_epochs=1
 ```
 
-The run's `swanlog/` directory stores hyperparameters and metrics, by default under `logs/train/runs/<timestamp>/swanlog/`. Only global rank 0 creates a run under DDP. `debug=fdr` disables logging, so use the one-epoch command above to check SwanLab. To upload a new run, log in and explicitly select online mode:
+The run's `swanlog/` directory stores hyperparameters and metrics, by default under `logs/train/runs/<run_id>/swanlog/`. Only global rank 0 creates a run under DDP. `debug=fdr` disables logging, so use the one-epoch command above to check SwanLab. To upload a new run, log in and explicitly select online mode:
 
 ```bash
 swanlab login
@@ -178,6 +226,41 @@ Legacy `data.fold=2` writes directly to the run directory. Do not combine it wit
 
 [OOF](source/utils/oof.py) runs the selected checkpoint (final weights if none was saved) on the entire held-out fold on rank zero, except in `fast_dev_run`. The combined `oof.csv` contains original training IDs, folds, targets, predictions and class probabilities. `cv_results.csv` lists fold accuracies and checkpoint paths. `cv_summary.json` reports mean and population standard deviation across folds, pooled sample accuracy and coverage. Partial runs have `complete: false`. Use a new output directory for each experiment.
 
+## FiftyOne sample review
+
+[Analysis](source/analyze.py) is separate from training. Launch a temporary local FiftyOne dataset on port 5151 or add `launch=false` for reports only. Standard CSV analysis and PCA do not need FiftyOne. The installed command is `analyze_command`. Use real run directories in place of the examples.
+
+```bash
+python -m pip install -e ".[fiftyone]"
+python source/analyze.py --help
+python source/analyze.py mode=dataset
+python source/analyze.py mode=oof cv_dir=logs/cv
+python source/analyze.py mode=errors cv_dir=logs/cv/fold_0 confidence=0.95
+python source/analyze.py mode=mistakes cv_dir=logs/cv
+python source/analyze.py mode=hardness cv_dir=logs/cv
+python source/analyze.py mode=compare runs=logs/a,logs/b
+python source/analyze.py mode=duplicates
+python source/analyze.py mode=leakage data.num_folds=5 data.fold_seed=42
+python source/analyze.py mode=leakage manifest=images.csv launch=false
+python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt similarity=0.995
+python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt method=umap
+```
+
+Reports are saved under `logs/analyze/runs/`: `samples.csv` contains the selected samples and available fold snapshot IDs; `summary.json` contains counts and full-run accuracy and confusion matrices (true rows, predicted columns). An empty selection does not open the app. No labels are changed.
+
+- `oof` reads `oof.csv` from a CV root or single fold. `errors` sorts errors by confidence. `mistakes` ranks possible label issues by `1 - P(target)`; `hardness` ranks uncertainty by entropy. These are review scores, not proof of incorrect labels.
+- `compare` displays disagreements only. Runs must match on sample IDs, labels, folds, class count and available data fingerprints. `pred_1`, `pred_2`, etc. follow the command order.
+- By default, analysis uses the official MNIST training pool and caches PNGs once under `data/analysis_cache`. For other images pass `manifest=images.csv`. IDs and labels are nonnegative integer indices. Paths are relative to the CSV. `fold` is required for leakage and `group_id` is optional.
+
+```csv
+sample_id,filepath,target,fold,group_id
+0,images/a.png,1,0,subject_01
+1,images/b.png,0,1,subject_02
+```
+
+- `duplicates` checks exact RGB pixels. `leakage` checks cross-fold pixel and group matches. For MNIST, specify the **same** fold count and seed as training. Optional `similarity` adds nearest cosine matches from a single checkpoint (quadratic time); inspect candidates manually.
+- `embeddings` saves aligned IDs, vectors and 2D coordinates in `features.npz`. Choose `method=pca`, `tsne` or `umap`. The [feature adapter](source/analysis/embeddings.py) expects MNIST preprocessing and the input to the final linear layer. Adapt it and use matching model settings for other architectures.
+
 ## Adapting to a new task
 
 The model handles the forward pass only. Replace `source/dataset/`, `source/models/` and their Hydra configs, then change only the files relevant to your task:
@@ -203,28 +286,28 @@ On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., ret
 
 ## Single-model and ensemble inference
 
-[Inference.py](source/Inference.py) runs in one process. Select **one** of `cv_dir`, `ckpt_path`, or `ckpt_paths`. With `cv_dir`, it reads saved checkpoints from `cv_results.csv`, not a glob of every checkpoint. Use matching model settings. It averages softmax probabilities before choosing a class.
+[inference.py](source/inference.py) runs in one process. Select **one** of `cv_dir`, `ckpt_path`, or `ckpt_paths`. With `cv_dir`, it reads saved checkpoints from `cv_results.csv`, not a glob of every checkpoint. Use matching model settings. It averages softmax probabilities before choosing a class.
 
 ```bash
 # All recorded folds
-python source/Inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
+python source/inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
 
 # One or several folds
-python source/Inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
-python source/Inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
 
 # Explicit checkpoints
-python source/Inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
-python source/Inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
+python source/inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
+python source/inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
 ```
 
 Without `input_dir`, inference uses official MNIST test images. A directory is scanned recursively; each image is converted to 28×28 grayscale and normalized like MNIST. `predictions.csv` contains the relative filename or test index, predicted class and probabilities.
 
 ## Checkpoints, resuming, and testing
 
-`train=false test=true` requires `ckpt_path` and computes test metrics without building an optimizer. Use `Inference.py` to export class probabilities.
+`train=false test=true` requires `ckpt_path` and computes test metrics without building an optimizer. Use `inference.py` to export class probabilities.
 
-By default, training outputs go to `logs/train/runs/<timestamp>/`. Under `checkpoints/`, `last.ckpt` stores the latest epoch and `epoch_*.ckpt` stores the best epoch by `val/acc`. After training, the engine tests the best weights, or the current weights if checkpointing is disabled.
+By default, training outputs go to `logs/train/runs/<run_id>/`. Under `checkpoints/`, `last.ckpt` stores the latest epoch and `epoch_*.ckpt` stores the best epoch by `val/acc`. After training, the engine tests the best weights, or the current weights if checkpointing is disabled.
 
 ```bash
 python source/train.py trainer.max_epochs=1 hydra.run.dir=logs/example
@@ -267,9 +350,16 @@ Tests cover data splits, consistency between training and checkpoint-only testin
 
 Migration references: [API index](https://lightning.ai/docs/pytorch/stable/optional-api/api), [Trainer](https://lightning.ai/docs/pytorch/stable/common/trainer.html), [Model](https://lightning.ai/docs/pytorch/stable/common/lightning_module.html), [Data](https://lightning.ai/docs/pytorch/stable/data/datamodule.html), [Checkpointing](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.ModelCheckpoint.html), [Early stopping](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.EarlyStopping.html), [Logging](https://lightning.ai/docs/pytorch/stable/extensions/logging.html).
 
-## Version history
+## Citation
 
-- **v0.4.0**: Separate optimizer, scheduler, loss and metric configs. OOF uses `valid_one_epoch` directly. Use `fold=0,3` or `fold=all` with `parallel=true` for one fold per visible GPU. Move `model.optimizer`, `model.scheduler` and `model.compile` in custom YAML to `optimizer`, `scheduler` and `trainer.compile`.
-- **v0.3.0**: Moved `src` to `source`, simplified training, and added single/multi-fold runs, OOF, ensemble inference and SwanLab. Replace the standalone evaluation command with `python source/train.py train=false test=true ckpt_path=...`.
-- **v0.2.1**: Added upstream attribution, migration notes, clone commands, and Python package metadata. Retained the local engine and configuration from v0.2.0.
-- **v0.2.0 (local development)**: Migrated training, evaluation, logging, callbacks, and single-node distributed execution to native PyTorch while retaining the Hydra entry points.
+If you use this native PyTorch template in your research, please cite the version you used:
+
+```bibtex
+@software{seeingtimes2026pytorchhydra,
+  author  = {{SeeingTimes}},
+  title   = {{PyTorch Hydra Template}},
+  year    = {2026},
+  version = {0.5.0},
+  url     = {https://github.com/jermmy19998/pytorch_hydra_template}
+}
+```

@@ -169,7 +169,10 @@ class SwanLabLogger:
         self.last_epoch_step = None
 
     def log_hyperparams(self, params):
-        self.run = self.sdk.init(config=params, **self.options)
+        options = self.options.copy()
+        if not options.get("name"):
+            options["name"] = params.get("run_name")
+        self.run = self.sdk.init(config=params, **options)
 
     def log_metrics(self, metrics, step):
         # Train, validation and test can share a global step; log epoch only once.

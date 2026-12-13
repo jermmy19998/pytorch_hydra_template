@@ -13,7 +13,6 @@ from torch.utils.data import DataLoader
 from source.engine.distributed import device_for
 
 from .instantiators import instantiate_callbacks, instantiate_loggers
-from .logging_utils import log_hyperparameters
 from .pylogger import current_rank
 from .seed import seed_everything
 
@@ -57,8 +56,6 @@ def build_components(cfg, stack):
     loggers = []
     if not current_rank() and not cfg.trainer.get("fast_dev_run"):
         loggers = instantiate_loggers(cfg.get("logger"), stack)
-        if loggers:
-            log_hyperparameters(cfg, model, loggers)
     return model, data, callbacks, loggers
 
 

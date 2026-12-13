@@ -1,0 +1,1 @@
+"""Optional image classification diagnostics."""

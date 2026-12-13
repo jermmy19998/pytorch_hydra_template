@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torch-hydra-template"
-version = "0.4.0"
+version = "0.5.0"
 readme = "README.md"
 description = "Native PyTorch training with Hydra configuration"
 requires-python = ">=3.11"
@@ -20,6 +20,8 @@ Repository = "https://github.com/jermmy19998/pytorch_hydra_template"
 Upstream = "https://github.com/ashleve/lightning-hydra-template"
 
 [project.optional-dependencies]
+fiftyone = ["fiftyone>=1.5,<2", "umap-learn>=0.5"]
+onnx = ["onnx>=1.16", "onnxscript>=0.3", "onnxruntime>=1.18"]
 swanlab = ["swanlab>=0.10.7,<1"]
 dev = ["pytest>=8", "packaging>=24", "ruff>=0.11", "pre-commit>=4"]
 search = ["hydra-optuna-sweeper>=1.2,<2"]
@@ -27,7 +29,9 @@ tensorboard = ["tensorboard>=2.18"]
 
 [project.scripts]
 train_command = "source.train:main"
-inference_command = "source.Inference:main"
+analyze_command = "source.analyze:main"
+export_command = "source.export:main"
+inference_command = "source.inference:main"
 
 [tool.setuptools.packages.find]
 include = ["source", "source.*", "configs"]
@@ -47,7 +51,8 @@ target-version = "py311"
 [tool.ruff.lint.per-file-ignores]
 "source/utils/__init__.py" = ["F401"]
 "source/train.py" = ["E402"]
-"source/Inference.py" = ["E402", "N999"]
+"source/analyze.py" = ["E402"]
+"source/inference.py" = ["E402", "N999"]
 
 
 [tool.pytest.ini_options]

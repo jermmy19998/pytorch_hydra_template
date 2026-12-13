@@ -41,6 +41,9 @@ parallel: false
 # task name, determines output directory path
 task_name: "train"
 
+# Shared by the default output directory, checkpoint metadata and experiment loggers.
+run_id: ${now:%Y%m%d_%H%M%S_%f}_${hydra:runtime.choices.model}_${hydra:runtime.choices.metric}_seed${seed}_lr${oc.select:optimizer.lr,na}_bs${oc.select:data.batch_size,na}
+
 # tags to help you identify your experiments
 # you can overwrite this in experiment configs
 # overwrite from command line with `python source/train.py tags="[first_tag, second_tag]"`
@@ -56,7 +59,7 @@ test: True
 ckpt_path: null
 
 # seed for random number generators in pytorch, numpy and python.random
-seed: null
+seed: 42
 
 hydra:
   help:
@@ -65,7 +68,7 @@ hydra:
       Usage: python source/train.py [group=option] [key=value ...]
         python source/train.py debug=fdr                         # one batch, no logging
         python source/train.py trainer.max_epochs=5 data.batch_size=64
-        python source/train.py logger=swanlab                    # offline by default
+        python source/train.py logger=csv,swanlab                # offline by default
         python source/train.py logger=swanlab logger.swanlab.mode=online
         python source/train.py train=false test=true ckpt_path=logs/example/checkpoints/last.ckpt
         python source/train.py ckpt_path=logs/example/checkpoints/last.ckpt

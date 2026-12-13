@@ -16,12 +16,17 @@ def amp_dtype_for(device, precision):
 
 
 @contextmanager
-def training_flags(deterministic, detect_anomaly):
+def training_flags(deterministic, detect_anomaly, benchmark=False):
+    cudnn = torch.backends.cudnn
+    old_flags = cudnn.deterministic, cudnn.benchmark
     previous = torch.are_deterministic_algorithms_enabled()
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
+        cudnn.deterministic = deterministic
+        cudnn.benchmark = benchmark and not deterministic
         torch.use_deterministic_algorithms(deterministic)
         with torch.autograd.set_detect_anomaly(detect_anomaly):
             yield
     finally:
+        cudnn.deterministic, cudnn.benchmark = old_flags
         torch.use_deterministic_algorithms(previous, warn_only=warn_only)

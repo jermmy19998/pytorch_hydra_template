@@ -61,6 +61,14 @@ def distributed_cli(main, *, worker):
     def entry(*args, **kwargs):
         # Accept pre-migration CLI overrides without passing training options to the model.
         overrides = fold_overrides(sys.argv[1:])
+        # Preserve Hydra's Cartesian logger sweep in multirun mode.
+        if not {"-m", "--multirun"}.intersection(overrides):
+            overrides = [
+                f"logger=[{arg[7:]}]"
+                if arg.startswith("logger=") and "," in arg and "[" not in arg and "(" not in arg
+                else arg
+                for arg in overrides
+            ]
         sys.argv[1:] = [
             a.removeprefix("model.")
             if a.startswith(("model.optimizer.", "model.scheduler."))

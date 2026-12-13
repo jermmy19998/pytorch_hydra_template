@@ -52,3 +52,16 @@ def test_package_targets():
                 module, _, name = target.rpartition(".")
                 assert module.startswith("source."), (file, target)
                 assert callable(getattr(import_module(module), name)), (file, target)
+
+
+def test_logger_shorthand(monkeypatch):
+    import sys
+
+    from source.engine.distributed import distributed_cli
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    entry = distributed_cli(lambda: sys.argv[1:], worker=None)
+    monkeypatch.setattr(sys, "argv", ["train", "logger=csv,swanlab", "fold=0,3"])
+    assert entry() == ["logger=[csv,swanlab]", "data.folds=[0,3]"]
+    monkeypatch.setattr(sys, "argv", ["train", "-m", "logger=csv,swanlab"])
+    assert entry() == ["-m", "logger=csv,swanlab"]

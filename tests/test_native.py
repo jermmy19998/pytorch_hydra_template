@@ -63,6 +63,7 @@ def test_resume_matches_two_continuous_epochs(cfg_train, tmp_path, tiny_mnist):
     cfg_train.data.data_dir = str(tiny_mnist)
     cfg_train.data.train_val_test_split = [32, 15, 17]
     cfg_train.data.batch_size = 16
+    cfg_train.data.num_workers = 2
     HydraConfig().set_config(cfg_train)
     cfg_train.test = False
     cfg_train.trainer.max_epochs = 2
@@ -178,3 +179,42 @@ def test_csv_custom_metrics(tmp_path):
     with (tmp_path / "csv/metrics.csv").open() as f:
         first, second = csv.DictReader(f)
     assert first["train/loss"] == "0.2" and second["val/dice"] == "0.9"
+
+
+def test_run_identity_and_best_checkpoint(cfg_train, tmp_path, tiny_mnist):
+    import json
+    from zipfile import ZipFile
+
+    import yaml
+
+    HydraConfig().set_config(cfg_train)
+    cfg_train.data.data_dir = str(tiny_mnist)
+    cfg_train.data.train_val_test_split = [32, 15, 17]
+    cfg_train.data.batch_size = 8
+    cfg_train.logger = OmegaConf.create(
+        {"csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}}
+    )
+    for seed in (0, 42):
+        cfg_train.seed = seed
+        folder = tmp_path / cfg_train.run_id
+        cfg_train.paths.output_dir = str(folder)
+        metrics, objects = train(cfg_train)
+        report = json.loads((folder / "run.json").read_text())
+        params = yaml.safe_load((folder / "csv/hparams.yaml").read_text())
+        assert report["run_name"] == params["run_name"] == folder.name
+        assert report["best_model_path"] == objects["best_model_path"]
+        assert report["best_score"] == pytest.approx(metrics["val/acc"].item())
+        saved = torch.load(report["best_model_path"], weights_only=True, map_location="cpu")
+        assert saved["run"]["seed"] == seed
+        assert saved["run"]["run_name"] == folder.name
+        assert saved["run"]["snapshot_id"] == report["snapshot_id"] == params["snapshot_id"]
+        with ZipFile(report["snapshot_path"]) as archive:
+            config = yaml.safe_load(archive.read("resolved.yaml"))
+            assert config["seed"] == seed
+            assert "source/engine/metrics.py" in archive.namelist()
+            assert "source/models/model.py" in archive.namelist()
+            assert (
+                json.loads(archive.read("manifest.json"))["data_sha256"] == report["data_sha256"]
+            )
+            assert not any(n.startswith("configs/local/") for n in archive.namelist())
+    assert len(list(tmp_path.glob("*/run.json"))) == 2

@@ -11,7 +11,7 @@ from omegaconf import OmegaConf
 from PIL import Image
 
 from source.dataset.components.folds import selected_folds
-from source.Inference import inference
+from source.inference import inference
 from source.train import train
 from source.utils.oof import merge_oof
 

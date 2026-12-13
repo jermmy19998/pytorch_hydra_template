@@ -25,7 +25,7 @@ from source.engine.callbacks import (
     RichProgressBar,
     direction,
 )
-from source.engine.checkpoint import checkpoint_state, load_weights, resume_checkpoint
+from source.engine.checkpoint import checkpoint_state, collect_rng, load_weights, resume_checkpoint
 from source.engine.distributed import distributed_cli, launch
 from source.engine.loss import build_loss
 from source.engine.optimizer import build_optimizer
@@ -40,10 +40,12 @@ from source.utils.builders import (
     world_size,
     wrap_ddp,
 )
-from source.utils.logging_utils import record_metrics
+from source.utils.logging_utils import log_hyperparameters, record_metrics, run_metadata
 from source.utils.oof import save_oof, with_folds
 from source.utils.precision import amp_dtype_for, training_flags
 from source.utils.pylogger import current_rank
+from source.utils.seed import set_loader_epoch
+from source.utils.snapshot import save_snapshot
 from source.utils.utils import batch_count, batch_limit, batches
 
 log = logging.getLogger(__name__)
@@ -58,6 +60,13 @@ def train(cfg: DictConfig):
     primary = current_rank() == 0
     with ExitStack() as stack, ExitStack() as training:
         options = cfg.trainer
+        stack.enter_context(
+            training_flags(
+                options.deterministic,
+                options.get("detect_anomaly", False),
+                options.get("benchmark", False),
+            )
+        )
         device = build_device(options)
         model, data, callbacks, loggers = build_components(cfg, stack)
         criterion = build_loss(cfg.loss, device)
@@ -92,9 +101,15 @@ def train(cfg: DictConfig):
 
         if cfg.train:
             training.enter_context(setup_stage(data, model, device, "train"))
-            training.enter_context(
-                training_flags(options.deterministic, options.get("detect_anomaly", False))
-            )
+        if primary:
+            run = run_metadata(cfg)
+            if cfg.train and not options.get("fast_dev_run"):
+                run.update(save_snapshot(cfg, data, device, world_size()))
+            if loggers:
+                log_hyperparameters(cfg, model, loggers, run)
+            log.info("Run: %s", run["run_name"])
+
+        if cfg.train:
             fast = options.get("fast_dev_run", False)
             early = None if fast else find_callback(callbacks, EarlyStopping)
             checkpoint = None if fast else find_callback(callbacks, ModelCheckpoint)
@@ -154,8 +169,8 @@ def train(cfg: DictConfig):
                 return should_stop
 
             for epoch in range(start, 1 if fast else options.max_epochs):
-                if hasattr(train_loader.sampler, "set_epoch"):
-                    train_loader.sampler.set_epoch(epoch)
+                set_loader_epoch(train_loader, epoch)
+                set_loader_epoch(val_loader, epoch)
                 started = perf_counter()
                 should_stop = False
                 validate_epoch = (epoch + 1) % options.check_val_every_n_epoch == 0
@@ -178,7 +193,11 @@ def train(cfg: DictConfig):
                 if validate_epoch and not should_stop:
                     should_stop = check_validation(mid_epoch=False)
                 step_scheduler(scheduler, cfg.get("scheduler"), metrics, validate_epoch)
-                if checkpoint and primary and (validate_epoch or not checkpoint.monitor):
+                saving = checkpoint and (validate_epoch or not checkpoint.monitor)
+                rank_rng = (
+                    collect_rng(device) if saving and not checkpoint.save_weights_only else None
+                )
+                if saving and primary:
                     checkpoint.save(
                         epoch=epoch,
                         step=global_step,
@@ -189,6 +208,8 @@ def train(cfg: DictConfig):
                             epoch=epoch,
                             global_step=global_step,
                             best_score=best_score,
+                            run=run,
+                            rank_rng=rank_rng,
                             **checkpoint_args,
                         ),
                     )
@@ -215,7 +236,7 @@ def train(cfg: DictConfig):
                     path=Path(cfg.paths.output_dir) / "oof.csv",
                 )
                 record("oof", oof_scores)
-            training.close()  # Restore training flags and tear down data before testing.
+            training.close()  # Tear down training data before testing.
 
         if cfg.test:
             if world_size() > 1:

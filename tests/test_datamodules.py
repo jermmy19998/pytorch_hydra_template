@@ -66,3 +66,23 @@ def test_stratified_folds(tiny_mnist):
 def test_invalid_fold(tiny_mnist, fold, k):
     with pytest.raises(ValueError, match="fold"):
         MNISTDataModule(data_dir=tiny_mnist, fold=fold, num_folds=k).setup()
+
+
+def test_seeded_sampler_and_split(tiny_mnist):
+    from source.utils.seed import set_loader_epoch
+
+    def make(seed, rank):
+        data = MNISTDataModule(tiny_mnist, (32, 15, 17), seed=seed)
+        data.setup(rank=rank, world_size=2)
+        return data, data.train_dataloader()
+
+    a, left = make(42, 0)
+    b, right = make(42, 1)
+    c, other = make(0, 0)
+    assert a.fingerprint() == b.fingerprint() == c.fingerprint()
+    assert left.generator.initial_seed() != right.generator.initial_seed()
+    order = list(left.sampler)
+    assert not set(order).intersection(right.sampler)
+    assert order != list(other.sampler)
+    set_loader_epoch(left, 1)
+    assert order != list(left.sampler)

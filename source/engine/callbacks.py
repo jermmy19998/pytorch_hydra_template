@@ -1,5 +1,6 @@
 """Validation decisions and rank-zero reporting for the native training loop."""
 
+import json
 import logging
 import math
 from dataclasses import dataclass, field
@@ -112,6 +113,8 @@ class ModelCheckpoint:
                     self.owned.add(str(dest))
                     if self.verbose:
                         log.info("Saved %s", dest)
+            if state.get("run"):
+                self._write_report(state["run"], folder, target)
             # Never remove checkpoints from another run when resuming.
             if (
                 removed in self.owned
@@ -119,6 +122,26 @@ class ModelCheckpoint:
                 and Path(removed).suffix == ".ckpt"
             ):
                 Path(removed).unlink(missing_ok=True)
+
+    def _write_report(self, run, folder, target):
+        best = self.best_model_path
+        summary = {
+            **run,
+            "monitor": self.monitor,
+            "mode": self.mode,
+            "best_score": self.scores[best] * direction(self.mode)
+            if best and self.monitor
+            else None,
+            "best_model_path": best or None,
+            "last_model_path": str(folder / "last.ckpt") if self.save_last else None,
+        }
+        report = Path(summary["output_dir"]) / "run.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        tmp = report.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(report)
+        if target and target == best:
+            log.info("Best checkpoint: %s (%s=%s)", best, self.monitor, summary["best_score"])
 
 
 @dataclass

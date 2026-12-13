@@ -154,3 +154,7 @@ configs/local/default.yaml
 .aim
 
 .ruff_cache/
+
+# Local test directories
+/test/
+/tests/
