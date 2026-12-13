@@ -3,24 +3,10 @@
 import hydra
 import numpy as np
 import torch
-from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
-from source.dataset.components.transforms import mnist_transforms
+from source.dataset.components.images import CSVImages
 from source.engine.checkpoint import load_weights
-
-
-class Images(Dataset):
-    def __init__(self, records):
-        self.paths = [record["filepath"] for record in records.values()]
-        self.transform = mnist_transforms()
-
-    def __len__(self):
-        return len(self.paths)
-
-    def __getitem__(self, index):
-        with Image.open(self.paths[index]) as image:
-            return self.transform(image.convert("L").resize((28, 28)))
 
 
 @torch.inference_mode()
@@ -37,7 +23,9 @@ def extract(cfg, records):
         lambda _, args: features.append(args[0].flatten(1).clone())
     )
     try:
-        for inputs in DataLoader(Images(records), batch_size=cfg.data.batch_size):
+        rows = {i: {**row, "sample_id": i} for i, row in records.items()}
+        dataset = CSVImages(rows, cfg.data.input_type, cfg.data.image_size, predict=True)
+        for inputs in DataLoader(dataset, batch_size=cfg.data.batch_size):
             model(inputs)
     finally:
         handle.remove()
@@ -68,7 +56,11 @@ def project(features, method, seed):
 def mark_neighbors(records, features, threshold, cross_fold):
     """Flag nearest cosine matches without allocating the full pairwise matrix."""
     ids = list(records)
-    folds = torch.tensor([r["fold"] for r in records.values()]) if cross_fold else None
+    folds = (
+        torch.tensor(np.unique([str(r["fold"]) for r in records.values()], return_inverse=True)[1])
+        if cross_fold
+        else None
+    )
     vectors = torch.nn.functional.normalize(torch.as_tensor(features).float())
     flagged = set()
     for start in range(0, len(ids), 256):

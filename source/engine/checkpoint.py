@@ -34,6 +34,8 @@ def resume_signature(cfg, world_size):
 
     keys = (
         "task",
+        "aggregation",
+        "top_k",
         "seed",
         "ema",
         "ema_decay",

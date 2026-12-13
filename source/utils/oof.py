@@ -13,6 +13,16 @@ from torch.utils.data import DataLoader
 
 from source import engine
 from source.dataset.components.folds import selected_folds
+from source.dataset.components.manifest import (
+    digest,
+    fold_id,
+    identifier,
+    read_rows,
+    sort_key,
+    training_rows,
+    write_rows,
+)
+from source.engine.aggregation import validation_volumes, volume_metrics
 from source.utils import parallel
 from source.utils.pylogger import current_rank
 
@@ -41,8 +51,37 @@ def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
                 meta = [fold, float(targets[i])] if targets is not None else []
                 writer.writerow([ids[i], *meta, probs])
                 continue
-            meta = [fold, int(targets[i])] if targets is not None else []
+            meta = (
+                [fold, int(targets[i]) if str(targets[i]) else ""] if targets is not None else []
+            )
             writer.writerow([ids[i], *meta, probs.index(max(probs)), *probs])
+
+
+def write_volumes(path, volumes):
+    with Path(path).open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        n = len(next(iter(volumes.values()))["probs"])
+        writer.writerow(
+            [
+                "volume_id",
+                "fold",
+                "target",
+                "prediction",
+                "num_slices",
+                *[f"prob_{i}" for i in range(n)],
+            ]
+        )
+        for key, row in volumes.items():
+            writer.writerow(
+                [
+                    key,
+                    row["fold"],
+                    row["target"],
+                    row["prediction"],
+                    row["num_slices"],
+                    *row["probs"],
+                ]
+            )
 
 
 def save_oof(
@@ -58,6 +97,8 @@ def save_oof(
     path,
     task="classification",
     loader=None,
+    aggregation="none",
+    top_k=5,
 ):
     """Use the validation loop on the entire held-out fold in original subset order."""
     if loader is None:
@@ -73,7 +114,16 @@ def save_oof(
         return_predictions=True,
         sync_dist=False,
     )
-    write_predictions(path, subset.indices, predictions, fold=fold, targets=targets)
+    records = getattr(subset, "records", None)
+    ids = [r["sample_id"] for r in records] if records else subset.indices
+    if aggregation != "none":
+        volumes = validation_volumes(records, predictions, aggregation, top_k)
+        scores.update(volume_metrics(volumes))
+        write_volumes(Path(path).with_name("oof_volume.csv"), volumes)
+        if all(not str(r.get("target", "")) for r in records):
+            scores.pop("acc", None)
+            targets = [""] * len(ids)
+    write_predictions(path, ids, predictions, fold=fold, targets=targets)
     return scores
 
 
@@ -86,10 +136,18 @@ def merge_oof(
     checkpoints=None,
     fold_metrics=None,
     monitor="val/acc",
+    manifest=None,
 ):
     """Merge only the requested folds, never stale files from a previous job."""
     if not files:
         raise ValueError("No OOF files selected")
+    if manifest is None and (Path(output_dir) / "fold.csv").is_file():
+        manifest = read_rows(Path(output_dir) / "fold.csv")
+    if manifest:
+        from collections import Counter
+
+        counts = Counter(r["fold"] for r in manifest.values())
+        pool_size = len(manifest)
     rows = {}
     columns = None
     scores = []
@@ -102,20 +160,31 @@ def merge_oof(
             if reader.fieldnames != columns:
                 raise ValueError("Inconsistent OOF columns")
             for row in reader:
-                index = int(row["sample_id"])
-                if int(row["fold"]) != fold or not 0 <= index < pool_size or index in rows:
+                index = identifier(row["sample_id"])
+                valid = (
+                    (index in manifest and manifest[index]["fold"] == fold)
+                    if manifest
+                    else type(index) is int and 0 <= index < pool_size
+                )
+                if fold_id(row["fold"]) != fold or not valid or index in rows:
                     raise ValueError(f"Invalid or duplicate OOF sample {index} in fold {fold}")
                 rows[index] = row
                 count += 1
-        expected = pool_size // num_folds + int(fold < pool_size % num_folds)
+        expected = (
+            counts[fold]
+            if manifest
+            else pool_size // num_folds + int(fold < pool_size % num_folds)
+        )
         if not count or count != expected:
             raise ValueError(f"Incomplete OOF fold {fold}: expected {expected}, got {count}")
         checkpoint = (checkpoints or {}).get(fold)
+        if fold_metrics is None and any(r["target"] == "" for r in rows.values()):
+            raise ValueError("Volume-only OOF requires volume metrics, not slice accuracy")
         if fold_metrics is None and "prob_0" not in columns:
             errors = [
                 float(row["prediction"]) - float(row["target"])
                 for row in rows.values()
-                if int(row["fold"]) == fold
+                if fold_id(row["fold"]) == fold
             ]
             values = {
                 "mae": fmean(abs(err) for err in errors),
@@ -128,7 +197,7 @@ def merge_oof(
             correct = sum(
                 row["prediction"] == row["target"]
                 for row in rows.values()
-                if int(row["fold"]) == fold
+                if fold_id(row["fold"]) == fold
             )
             values = {"acc": correct / count}
         else:
@@ -151,7 +220,7 @@ def merge_oof(
     with (root / "oof.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()
-        writer.writerows(rows[i] for i in sorted(rows))
+        writer.writerows(rows[i] for i in sorted(rows, key=sort_key))
     return summarize_folds(scores, pool_size, root, monitor)
 
 
@@ -181,14 +250,18 @@ def summarize_folds(scores, pool_size, root, monitor):
             pooled = sum(s[f"oof/{key}"] ** power * s["samples"] for s in scores)
             summary[f"oof_{key}"] = (pooled / summary["samples"]) ** (1 / power)
     with (root / "cv_results.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(scores[0]))
+        writer = csv.DictWriter(
+            file, fieldnames=list(dict.fromkeys(k for row in scores for k in row))
+        )
         writer.writeheader()
         writer.writerows(scores)
     (root / "cv_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
 
-def aggregate_folds(results, files, root, pool_size, num_folds, monitor):
+def aggregate_folds(
+    results, files, root, pool_size, num_folds, monitor, manifest=None, aggregation="none", top_k=5
+):
     """Average common metrics and report sample-weighted OOF accuracy separately."""
     aggregated = {
         key: torch.stack([r["metrics"][key] for r in results.values()]).mean()
@@ -208,10 +281,30 @@ def aggregate_folds(results, files, root, pool_size, num_folds, monitor):
             root,
             pool_size=pool_size,
             num_folds=num_folds,
+            manifest=manifest,
             monitor=monitor,
             fold_metrics={f: r["metrics"] for f, r in results.items()},
             checkpoints={f: r["best_model_path"] for f, r in results.items()},
         )
+        if aggregation != "none":
+            from source.engine.aggregation import aggregate
+
+            with (root / "oof.csv").open(encoding="utf-8") as stream:
+                raw = list(csv.DictReader(stream))
+            volumes = aggregate(
+                [manifest[identifier(r["sample_id"])] for r in raw],
+                [[float(v) for k, v in r.items() if k.startswith("prob_")] for r in raw],
+                aggregation,
+                top_k,
+            )
+            write_volumes(root / "oof_volume.csv", volumes)
+            summary["volumes"] = len(volumes)
+            for key, value in volume_metrics(volumes).items():
+                summary["oof_" + key] = value
+                aggregated["oof/" + key] = torch.tensor(value)
+            (root / "cv_summary.json").write_text(
+                json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+            )
         log.info(
             "CV %s %.5f +/- %.5f (%d/%d samples)",
             monitor,
@@ -240,23 +333,64 @@ def with_folds(train):
         # A spawned GPU process receives a single, already configured split.
         if parallel.assigned_gpu is not None:
             return train(cfg)
-        folds = selected_folds(cfg)
+        manifest = training_rows(cfg.data)
+        folds = selected_folds(cfg, manifest)
         devices = parallel.fold_devices(cfg, folds) if cfg.get("parallel") else []
         if not folds:
             return train(cfg)
 
         primary = current_rank() == 0
         root = Path(cfg.paths.output_dir)
+        if manifest is None and cfg.data._target_.endswith("MNISTDataModule"):
+            from source.dataset.components.folds import mnist_rows
+
+            if primary:
+                manifest = mnist_rows(cfg.data)
+        frozen = root / "fold.csv"
+        if manifest and primary:
+            from source.dataset.components.manifest import resolve_csv
+
+            original = resolve_csv(cfg.data)
+            destinations = [frozen, *(root / f"fold_{key}" / "fold.csv" for key in folds)]
+            if original and any(original.resolve() == p.resolve() for p in destinations):
+                raise ValueError("Choose a run directory separate from the input CSV")
+            write_rows(manifest, frozen, overwrite=True)
+            settings = {
+                "aggregation": cfg.aggregation,
+                "top_k": cfg.top_k,
+                "fold_sha256": digest(manifest),
+                "input_type": cfg.data.input_type,
+                "image_size": list(cfg.data.image_size)
+                if hasattr(cfg.data.image_size, "__iter__")
+                else cfg.data.image_size,
+            }
+            (root / "evaluation.json").write_text(
+                json.dumps(settings, indent=2) + "\n", encoding="utf-8"
+            )
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()
+            if not primary and frozen.exists():
+                manifest = read_rows(frozen)
         jobs = []
         for fold in folds:
             job = cfg.copy()
+            if manifest:
+                job.data.fold_csv = str(frozen.resolve())
+                job.data.columns = None
+                job.data.image_root = None
+                job.data.num_folds = len({r["fold"] for r in manifest.values()})
             job.data.fold = fold
+            job.data.folds = None
             if devices:
                 job.trainer.accelerator = "gpu"
-            folder = root / f"fold_{fold}" if cfg.data.get("folds") is not None else root
+            folder = root / f"fold_{fold}" if cfg.data.get("fold") is None else root
             job.paths.output_dir = str(folder)
             if primary:
                 folder.mkdir(parents=True, exist_ok=True)
+                if manifest and folder != root:
+                    (folder / "evaluation.json").write_text(
+                        json.dumps(settings, indent=2) + "\n", encoding="utf-8"
+                    )
             jobs.append(job)
 
         outputs = parallel.parallel_folds(jobs, devices) if len(devices) > 1 else None
@@ -268,7 +402,7 @@ def with_folds(train):
                 metrics, path, size = outputs[i]
             else:
                 if primary:
-                    log.info("Training fold %d in %s", fold, job.paths.output_dir)
+                    log.info("Training fold %s in %s", fold, job.paths.output_dir)
                 metrics, objects = train(job)
                 path = objects["inference_path"]
                 size = (
@@ -280,12 +414,20 @@ def with_folds(train):
                     del objects
             if size is not None:
                 files[fold] = Path(job.paths.output_dir) / "oof.csv"
-                pool_size = size
+                pool_size = len(manifest) if manifest else size
             results[fold] = {"metrics": metrics, "best_model_path": path}
 
         aggregated = (
             aggregate_folds(
-                results, files, root, pool_size, cfg.data.num_folds, cfg.metric.monitor
+                results,
+                files,
+                root,
+                pool_size,
+                cfg.data.num_folds,
+                cfg.metric.monitor,
+                manifest,
+                cfg.aggregation,
+                cfg.top_k,
             )
             if primary
             else metrics

@@ -15,7 +15,10 @@ if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
-from source.analysis.records import mark_duplicates, mnist_records, read_manifest, read_oof
+from source.analysis.records import image_records, mark_duplicates, mnist_records, read_oof
+from source.analysis.volumes import load_table, render, review_index, volume_review
+from source.dataset.components.manifest import fold_id, sort_key
+from source.engine.aggregation import volume_metrics
 
 
 def load_runs(cfg):
@@ -84,7 +87,7 @@ def select_samples(cfg, records, runs):
             flagged.update(
                 mark_neighbors(records, extract(cfg, records), cfg.similarity, cross_fold)
             )
-        return sorted(flagged)
+        return sorted(flagged, key=sort_key)
     if cfg.mode == "compare":
         return [i for i in records if len({rows[i]["prediction"] for rows in runs.values()}) > 1]
     if cfg.mode == "errors":
@@ -114,17 +117,56 @@ def analyze(cfg):
         or not 0 < cfg.similarity <= 1
     ):
         raise ValueError("Use similarity in (0, 1] with ckpt_path and mode=duplicates or leakage")
-    runs = load_runs(cfg)
-    ids = sorted(next(iter(runs.values()))) if runs else None
-    records = read_manifest(cfg.manifest) if cfg.manifest else mnist_records(cfg, ids)
-    if ids is not None:
-        if not records.keys() >= set(ids):
-            raise ValueError("Missing OOF sample IDs in image manifest")
-        records = {i: records[i] for i in ids}
-    results = attach_predictions(records, runs)
-    selected = select_samples(cfg, records, runs)
-    out = Path(cfg.paths.output_dir)
+    if cfg.level not in ("sample", "slice", "volume"):
+        raise ValueError("Choose level=sample, slice or volume")
+    table, settings = load_table(cfg)
+    if cfg.mode == "leakage" and cfg.fold is not None:
+        raise ValueError("Cross-fold leakage checks require all folds")
+    if cfg.level == "slice" and settings.get("input_type") == "3d":
+        raise ValueError("Whole-volume predictions cannot be scored as slices")
+    out = Path(cfg.paths.output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if cfg.fold is not None and table:
+        table = {i: r for i, r in table.items() if r.get("fold") == fold_id(cfg.fold)}
+        if not table:
+            raise ValueError("No rows for requested fold")
+    if cfg.mode == "segmentation":
+        from source.analysis.segmentation import review_masks
+
+        return review_masks(cfg, table, out)
+    runs = load_runs(cfg)
+    if cfg.fold is not None:
+        for name, rows in runs.items():
+            runs[name] = {i: r for i, r in rows.items() if r["fold"] == fold_id(cfg.fold)}
+            if not runs[name]:
+                raise ValueError("No OOF samples for requested fold")
+    ids = sorted(next(iter(runs.values())), key=sort_key) if runs else None
+    if table and ids is not None:
+        if not table.keys() >= set(ids):
+            raise ValueError("Missing OOF sample IDs in image manifest")
+        if cfg.level == "volume" or settings.get("fold_sha256"):
+            folds = {r["fold"] for r in next(iter(runs.values())).values()}
+            if {idx for idx, r in table.items() if r.get("fold") in folds} != set(ids):
+                raise ValueError("Incomplete OOF coverage of selected folds")
+        table = {i: table[i] for i in ids}
+    records = (
+        image_records(table)
+        if table and any(r.get("filepath") for r in table.values())
+        else mnist_records(cfg, ids, table)
+    )
+    for rows in runs.values():
+        for idx, r in records.items():
+            if r["fold"] not in (None, rows[idx]["fold"]) or r["target"] != rows[idx]["target"]:
+                raise ValueError(f"Target or fold mismatch for sample {idx}")
+            r["fold"] = rows[idx]["fold"]
+    records, runs = volume_review(cfg, records, runs, settings)
+    if runs and any(r["target"] is None for r in records.values()):
+        raise ValueError("Missing slice labels; use level=volume with volume_target instead")
+    results = attach_predictions(records, runs)
+    if cfg.level == "volume":
+        for name, rows in runs.items():
+            results[name].update(volume_metrics(rows))
+    selected = select_samples(cfg, records, runs)
     points = None
     if cfg.mode == "embeddings":
         from source.analysis.embeddings import extract, project
@@ -132,8 +174,11 @@ def analyze(cfg):
         features = extract(cfg, records)
         points = project(features, cfg.method, cfg.seed)
         np.savez(out / "features.npz", sample_id=list(records), embeddings=features, points=points)
+    render(records, out, selected)
+    review_index(out, records, selected, runs)
     summary = {
         "mode": cfg.mode,
+        "level": cfg.level,
         "samples": len(records),
         "selected": len(selected),
         "results": results,
@@ -158,7 +203,8 @@ def analyze(cfg):
         from source.analysis.fiftyone_utils import launch_viewer
 
         try:
-            launch_viewer(records, runs, selected, points, cfg.port)
+            shown = {i: records[i] for i in selected} if points is None else records
+            launch_viewer(shown, runs, selected, points, cfg.port)
         except ModuleNotFoundError as exc:
             if exc.name != "fiftyone":
                 raise

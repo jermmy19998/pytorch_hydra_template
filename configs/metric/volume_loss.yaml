@@ -1,0 +1,5 @@
+monitor: val/volume_loss
+mode: min
+meter:
+  _target_: source.engine.metrics.ClassificationMetrics
+  _partial_: true

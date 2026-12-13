@@ -4,7 +4,7 @@ batch_size: 128 # Needs to be divisible by the number of devices (e.g., if in a 
 train_val_test_split: [55_000, 5_000, 10_000]
 num_workers: 0
 pin_memory: False
-# A zero-based fold uses only official training examples.
+# The CSV owns fold membership. Legacy MNIST settings apply only without a CSV.
 fold: null
 num_folds: 5
 fold_seed: 42
@@ -13,3 +13,19 @@ seed: ${oc.select:seed,null}
 
 split: official
 task: ${oc.select:task,classification}
+fold_csv: auto
+image_root: null
+columns:
+  sample_id: null
+  filepath: null
+  target: null
+  fold: null
+  group_id: null
+  weight: null
+  volume_id: null
+  slice_id: null
+  volume_target: null
+  mask_path: null
+  prediction_path: null
+input_type: 2d
+image_size: 28

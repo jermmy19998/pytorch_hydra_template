@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.6.2</h1>
+<h1 align="center">PyTorch Hydra Template · v0.7.0</h1>
 
 <div align="center">
 
@@ -26,6 +26,8 @@
 </div>
 
 用原生 PyTorch 和 Hydra 搭建深度学习项目，支持单卡训练、分布式训练和交叉验证。🚀
+
+[直接使用已有 CSV 分折](#csv-分折与整卷分析)，也可以一次生成后重复使用。支持 2D 图片、相邻切片（2.5D）和原生 3D 体数据，训练后可按样本或整卷查看折外预测（OOF）。
 
 > **代码来源**：本仓库基于 [ashleve/lightning-hydra-template](https://github.com/ashleve/lightning-hydra-template) 改编，保留上游 [MIT 许可证和版权声明](LICENSE)。这是独立维护的原生 PyTorch 版本，版本号仅适用于本仓库，并非上游官方发布。
 
@@ -70,15 +72,15 @@ python -m pip install -e ".[swanlab,fiftyone]"
 ```bash
 python -m pip check
 python source/train.py --help
-python source/train.py debug=fdr
-python source/train.py trainer.max_epochs=1 logger=csv seed=0
+python source/train.py debug=fdr data.fold_csv=null
+python source/train.py data.fold_csv=null trainer.max_epochs=1 logger=csv seed=0
 ```
 
 依赖和命令入口定义在 `pyproject.toml`。移动项目目录后需重新安装可编辑包。安装后可在仓库外运行 `train_command`、`inference_command` 和 `analyze_command`。
 
-首次运行会下载 MNIST 至 `data/`。默认 CPU 训练 10 轮，全局批量 128，Adam 学习率 0.001。官方训练集划分为 55,000 张训练、5,000 张验证，官方 10,000 张测试图像保持独立。仅在复现旧实验时使用 `data.split=legacy` 合并重划。
+`data.fold_csv=null` 会忽略本地分折表。首次运行会下载 MNIST 至 `data/`。默认 CPU 训练 10 轮，全局批量 128，Adam 学习率 0.001。官方训练集划分为 55,000 张训练、5,000 张验证，官方 10,000 张测试图像保持独立。仅在复现旧实验时使用 `data.split=legacy` 合并重划。读取 NIfTI 文件需安装 `python -m pip install -e ".[volumes]"`，NPY 无需额外依赖。
 
-## v0.6.2 训练选项
+## v0.7.0 训练选项
 
 默认 `task=classification`。`task=regression` 使用单输出、MSE 损失和 MAE 指标，示例把数字标签当数值目标。更换数据时修改 [dataset.py](source/dataset/dataset.py)，加载与采样在 [loader.py](source/dataset/loader.py)。分类使用分层折，回归使用打乱后的普通折。
 
@@ -131,12 +133,13 @@ torchrun --help
 ```text
   task                  classification (default) | regression (scalar)
   data                  mnist (default)
-  model                 mnist (default)
+  model                 mnist (default) | volume (3D)
   trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
   optimizer             adam (default) | adamw
   scheduler             plateau (default) | cosine; use '~scheduler' to disable
   loss                  cross_entropy (classification) | mse (regression default) | mae
   metric                accuracy (classification) | loss | mae (regression default) | rmse
+                        volume_acc | volume_auc (binary) | volume_loss
   callbacks             default | none | model_checkpoint | early_stopping |
                         model_summary | rich_progress_bar
   logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -167,13 +170,15 @@ torchrun --help
   tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
   task_name             string (train); controls the log filename
   run_id                string (generated from time, model, metric, seed, LR and batch size)
-  fold                  omit for the standard split | 2 | 0,3 | all (examples)
-                        IDs must be unique integers from 0 to data.num_folds - 1
-  data.folds            null (default) | all | list, e.g. 'data.folds=[0,3]'
+  fold                  1 | 1,3 | A,B | all; default all with CSV, standard otherwise
+                        CSV IDs are used as written; legacy MNIST without CSV uses 0..K-1
+  data.folds            null (default) | all | list, e.g. 'data.folds=[1,3]'
   data.fold             null (default) | one ID; legacy layout without fold_N/
                         Choose only one of fold, data.fold and data.folds.
-  data.num_folds        integer >= 2 (5)
+  data.num_folds        integer >= 2 (5); only for legacy MNIST without CSV
   data.fold_seed        integer (42); keep fixed across folds
+  aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
+  top_k                 positive integer (5); topk_mean uses up to this many slices
   parallel              bool (false); one fold per visible GPU, no torchrun or DDP
   oof                   null (auto: on only for fold training) | true | false
                         Requires fold training when true. Does not toggle epoch validation.
@@ -187,6 +192,15 @@ torchrun --help
 
 ```text
   data.data_dir              directory (paths.data_dir)
+  data.fold_csv              auto (data_dir/fold.csv) | CSV path | null (legacy MNIST)
+  data.image_root            path for relative images (default: CSV directory)
+  data.input_type            2d (default) | rgb | 2.5d | 3d
+  data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d)
+  CSV column overrides       null (canonical name) or original header for each key:
+                             data.columns.sample_id, data.columns.filepath, data.columns.fold,
+                             data.columns.target, data.columns.group_id, data.columns.volume_id,
+                             data.columns.slice_id, data.columns.volume_target, data.columns.weight,
+                             data.columns.mask_path, data.columns.prediction_path
   data.batch_size            positive global integer (128), divisible by world size
   data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
   data.split                 official (default) | legacy (pool train and test)
@@ -253,6 +267,7 @@ torchrun --help
   scheduler.T_max           cosine: positive integer (trainer.max_epochs)
   loss.label_smoothing      number in [0,1] (0.0)
   metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+                            val/volume_acc | val/volume_auc | val/volume_loss
   metric.mode               max (accuracy) | min (loss, mae, rmse)
   metric.meter.task         inherits task with metric=loss
   metric.meter._partial_    true (required for the device-aware meter factory)
@@ -411,7 +426,7 @@ python source/train.py trainer.max_epochs=1 logger=csv,swanlab seed=42 trainer.d
 
 每次实验请使用新目录。每次保存权重时，运行目录或各折目录下的 `run.json` 会记录最佳权重、最后一轮权重和 `repro/<snapshot_id>.zip` 路径。原生检查点的 `run`、CSV 超参数和 SwanLab 配置中都有同一个快照 ID。正常训练（不含 `fast_dev_run`）会保存当时的 `source/**/*.py`、YAML 配置（排除 `configs/local`）、解析后的配置、依赖版本、运行环境和文件哈希。快照在训练时直接读取本地磁盘上的文件，包括已保存的修改和新增的源码文件，不依赖 Git 或 GitHub。解析后的配置可能含敏感信息，请勿直接公开快照。
 
-替换下面的 `YOUR_RUN_ID`，多折时再追加 `/fold_0` 等折目录。只解压可信快照，使用相同环境与原始数据。重建环境时对照 `requirements.lock` 和 `manifest.json`。复现默认只写 CSV，结果保存到新目录。
+替换下面的 `YOUR_RUN_ID`，多折时再追加 `/fold_1` 等折目录。只解压可信快照，使用相同环境与原始数据。重建环境时对照 `requirements.lock` 和 `manifest.json`。复现默认只写 CSV，结果保存到新目录。
 
 ```bash
 run=logs/YOUR_RUN_ID
@@ -521,9 +536,68 @@ torchrun --standalone --nproc-per-node=2 source/train.py train=false trainer=ddp
 
 `LOCAL_RANK` 绑定本机 GPU，`RANK` 和 `WORLD_SIZE` 决定数据分片和全局指标汇总。只有全局 rank 0 运行 Hydra、写日志与检查点；其他进程接收同一份已解析的任务配置。顺序执行 `-m` 扫描时，每次实验独立创建并释放进程组。跨节点运行需要各节点能访问相同的代码、数据和检查点路径；当前仅验证了单机 CPU 双进程。
 
-## 分层 K 折交叉验证
+## CSV 分折与整卷分析
 
-默认 `data.fold=null`，使用普通划分。指定从 0 开始的折号后，改用[分层 K 折](source/dataset/components/folds.py)，忽略 `train_val_test_split`。五折时，每折从官方训练集取 48,000 张训练、12,000 张验证，官方测试集的 10,000 张不参与分折。所有折保持相同的 `data.fold_seed=42`，训练随机性另由 `seed` 控制。
+已有划分直接传 `data.fold_csv`，不会重新分折。默认自动读取 `data/fold.csv`，省略 `fold` 时运行 CSV 全部折。可用 0、1、不连续整数、保留前导零的编号或简单英文名称，各折大小可以不同。每行只属于一个验证折，其余折用于训练，不要把独立测试集混入。`gen_fold.py` 是可选工具，默认输出 `data/fold.csv`，从 1 开始，`--start 0` 可改编号；不会自动覆盖已有文件。仅在没有 CSV 时保留原有 MNIST 示例：不选折用普通划分，指定折时按旧的 0 起始编号生成运行目录内的 CSV。
+
+**用 CPU 跑通一折。** 示例把分折表放在独立目录，不会改变默认自动读取的文件。每次运行使用新的实验目录。
+
+```bash
+test -f data/mnist_cv/fold.csv || python source/gen_fold.py --num-folds 5 --output data/mnist_cv/fold.csv
+mkdir -p logs
+run_dir=$(mktemp -d logs/mnist_demo.XXXXXXXX)
+python source/train.py data.fold_csv=data/mnist_cv/fold.csv fold=1 trainer.accelerator=cpu trainer.max_epochs=1 logger=csv oof=true hydra.run.dir=$run_dir
+python source/analyze.py mode=errors cv_dir=$run_dir/fold_1 launch=false
+```
+
+运行目录下的 `fold.csv` 固定本次划分，`evaluation.json` 记录评估设置。权重在 `fold_1/checkpoints/`。`oof.csv` 只包含实际运行的验证折，启用整卷聚合后还会生成 `oof_volume.csv`。
+
+```bash
+# Existing folds: no generation or re-splitting
+python source/train.py data.fold_csv=data/fold.csv fold=all
+python source/train.py data.fold_csv=data/custom.csv data.columns.filepath=image data.columns.fold=cv data.columns.target=label fold=A,B
+
+# Optional generation: choose one source and a fresh destination
+python source/gen_fold.py --help
+python source/gen_fold.py --num-folds 5
+python source/gen_fold.py --images data/classes --output data/classes.csv
+python source/gen_fold.py --input images.csv --strategy group --num-folds 4 --output data/groups.csv
+python source/gen_fold.py --input existing.csv --strategy keep --column fold=cv --column filepath=image --output data/imported.csv
+```
+
+普通图像最少提供 `filepath,fold,target`，省略 `sample_id` 时用路径作唯一 ID。路径默认相对 CSV；MNIST 内置数据只需 `sample_id,fold`。多切片任务示例：
+
+```csv
+sample_id,filepath,fold,group_id,volume_id,slice_id,target,volume_target
+S01,a/00.png,1,P1,V1,0,0,1
+S02,a/01.png,1,P1,V1,1,1,1
+S03,b/00.png,3,P2,V2,0,0,0
+S04,b/01.png,3,P2,V2,1,0,0
+```
+
+`volume_id` 必须全局唯一，`slice_id` 按数值排序，`group_id` 可选。没有真实切片标签时整列省略 `target`，使用 `volume_target` 做弱监督并选择整卷指标；这不等价于有切片标注或多实例学习，不输出切片准确率。二分类 `max` 和 `topk_mean` 聚合正类概率，多分类逐类取值再归一化；`weighted_mean` 读取 `weight`。`volume_auc` 要求验证折同时含两个类别。`oof.csv` 保留逐样本结果，`oof_volume.csv` 保存整卷结果。推理的 `input_csv` 是新样本，不能用训练集的集成预测代替 OOF。运行目录与快照包含 CSV，可能含私有路径和标识，请妥善保管。
+
+```bash
+# Slice training with volume validation and checkpoint selection
+python source/train.py data.fold_csv=data/slices.csv fold=all aggregation=topk_mean top_k=3 metric=volume_acc model.net.output_size=2 hydra.run.dir=logs/slices
+python source/analyze.py mode=errors level=volume cv_dir=logs/slices launch=false
+python source/analyze.py mode=errors level=slice cv_dir=logs/slices/fold_1 confidence=0.95
+python source/analyze.py mode=leakage data.fold_csv=data/slices.csv launch=false
+python source/inference.py cv_dir=logs/slices input_csv=data/unseen.csv model.net.output_size=2
+
+# Three neighboring slices or a native 3D input
+python source/train.py data.fold_csv=data/slices.csv fold=1 data.input_type=2.5d model.net.input_size=2352 model.net.output_size=2 aggregation=mean metric=volume_auc
+python -m pip install -e '.[volumes]'
+python source/train.py data.fold_csv=data/volumes.csv fold=all model=volume data.input_type=3d 'data.image_size=[32,64,64]' hydra.run.dir=logs/volumes
+python source/analyze.py mode=errors level=volume cv_dir=logs/volumes launch=false
+python source/analyze.py mode=segmentation level=volume manifest=data/masks.csv 'spacing=[2,1,1]' tolerance=1 launch=false
+```
+
+原生 3D 每行一个样本，使用 `sample_id,filepath,fold,target`，支持 `[D,H,W]` 的 `.npy` 和可选 NIfTI。默认整卷缩放到 28³，`null` 保持原尺寸，同批形状须一致。2.5D 取同卷前、中、后三张，边界复制。FiftyOne 用预览图筛选；可打开报告目录的 `index.html`；`samples.csv` 的 `viewer` 指向本地 HTML，可滚动查看切片、正交中心图与切片概率曲线（如有）。预览不用于定量测量。
+
+分割分析读取已有 `mask_path,prediction_path` 离散掩码，不训练分割网络。多类设置 `mask_class`。整卷按连续切片重建或读取 3D 掩码，原始网格须对齐。HD95 为双向表面距离合并的第 95 百分位，Surface Dice 按表面体素计数，不按面积加权。`spacing` 顺序为 D,H,W 或 H,W，默认用 NIfTI 体素大小，其他格式默认单位间隔。双方空掩码 Dice=1、HD95=0，单方为空 HD95 未定义，单独计数。
+
+### 训练命令
 
 ```bash
 # All folds on CPU
@@ -533,10 +607,10 @@ python source/train.py fold=all oof=true trainer.accelerator=cpu logger=csv,swan
 python source/train.py fold=2 trainer=gpu oof=true seed=42
 
 # Selected folds, sequential by default
-python source/train.py fold=0,3 oof=true seed=42
+python source/train.py fold=1,3 oof=true seed=42
 
 # One independent fold per visible GPU
-python source/train.py fold=0,3 parallel=true oof=true seed=42
+python source/train.py fold=1,3 parallel=true oof=true seed=42
 
 # All folds on two GPUs, with remaining folds queued
 CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true oof=true seed=42 logger=csv hydra.run.dir=logs/cv
@@ -545,16 +619,16 @@ CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true oof=true 
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp fold=all oof=true seed=42
 
 # Evaluate one fold
-python source/train.py train=false fold=0 ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
+python source/train.py train=false fold=1 ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt
 ```
 
-`fold=0,3` 等价于 `'data.folds=[0,3]'`，不需要引号、方括号或 `-m`。`fold=all` 使用 `data.num_folds`（默认 5）。不指定 `parallel=true` 时各折依次执行，默认设备是 CPU，单卡请加 `trainer=gpu`。
+`fold=1,3` 等价于 `'data.folds=[1,3]'`，不需要引号、方括号或 `-m`。`fold=all` 读取 CSV 内所有折号。不指定 `parallel=true` 时各折依次执行，默认设备是 CPU，单卡请加 `trainer=gpu`。
 
 终端进度条原地刷新，每轮结束保留一行摘要。加上 `callbacks.rich_progress_bar.live=false` 可关闭动态进度条，保留摘要。终端轮次从 1 开始，CSV 和权重文件里的轮次仍从 0 开始。
 
 `parallel=true` 自动使用可见的 CUDA GPU，每张卡同时只训练一折，空闲后领取下一折。只有一张卡时依次执行。每折独立使用完整的 `data.batch_size`，模型、优化器、日志和权重各自独立，输出到 `fold_<折号>/`。不要与 `torchrun` 或 `trainer=ddp` 混用；DDP 是多卡共同训练同一折。
 
-旧写法 `data.fold=2` 直接写入运行目录，不能与 `fold` 或 `data.folds` 同时使用。续训时一次只恢复一折，保持划分参数一致。折训练默认开启 `oof=true`，不逐折评估独立测试集。`oof=false` 跳过额外的整折预测和 OOF/CV 文件生成，不影响每轮验证。如需单独评估该折的独立测试集，使用 `train=false fold=0 ckpt_path=...`，折号须与权重一致。不分折的普通训练仍默认评估测试集。
+旧写法 `data.fold=2` 直接写入运行目录，不能与 `fold` 或 `data.folds` 同时使用。续训时一次只恢复一折，保持划分参数一致。折训练默认开启 `oof=true`，不逐折评估独立测试集。`oof=false` 跳过额外的整折预测和 OOF/CV 文件生成，不影响每轮验证。如需单独评估该折的独立测试集，使用 `train=false fold=1 ckpt_path=...`，折号须与权重一致。不分折的普通训练仍默认评估测试集。
 
 [OOF](source/utils/oof.py) 在主进程上使用选中的最佳权重重新预测该折完整验证集，没有保存最佳权重时用最后的模型，`fast_dev_run` 跳过。合并的 `oof.csv` 包含原始训练样本编号、折号、标签、预测类别和各类概率。`cv_results.csv` 记录各折准确率和权重路径，`cv_summary.json` 记录折均值、总体标准差、按样本计算的整体准确率和覆盖情况。只跑部分折会标记 `complete: false`。重复实验请换输出目录。
 
@@ -567,22 +641,22 @@ python -m pip install -e ".[fiftyone]"
 python source/analyze.py --help
 python source/analyze.py mode=dataset
 python source/analyze.py mode=oof cv_dir=logs/cv
-python source/analyze.py mode=errors cv_dir=logs/cv/fold_0 confidence=0.95
+python source/analyze.py mode=errors cv_dir=logs/cv/fold_1 confidence=0.95
 python source/analyze.py mode=mistakes cv_dir=logs/cv
 python source/analyze.py mode=hardness cv_dir=logs/cv
 python source/analyze.py mode=compare runs=logs/a,logs/b
 python source/analyze.py mode=duplicates
 python source/analyze.py mode=leakage data.num_folds=5 data.fold_seed=42
 python source/analyze.py mode=leakage manifest=images.csv launch=false
-python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt similarity=0.995
-python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt method=umap
+python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt similarity=0.995
+python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt method=umap
 ```
 
 默认输出到 `logs/analyze_<timestamp>/`：`samples.csv` 保存筛选后的样本和可用的各折快照 ID，`summary.json` 保存数量、完整输入集的准确率与混淆矩阵（行是真实类别，列是预测类别）。没有匹配样本时不会启动界面。分析不会修改原始标签。
 
 - `oof` 支持交叉验证根目录或单折目录中的 `oof.csv`。`errors` 按错误预测置信度排序，`mistakes` 按 `1 - P(target)` 排查疑似错标，`hardness` 按预测熵筛选困难样本。排序只供人工复核，不代表标签一定错误。
 - `compare` 仅展示模型预测不一致的样本，要求样本 ID、标签、折号、类别数和已有的数据指纹一致。界面中的 `pred_1`、`pred_2` 等按命令输入顺序排列。
-- 默认使用 MNIST 官方训练集，在 `data/analysis_cache` 缓存原图。自定义图片传入 `manifest=images.csv`，使用非负整数 ID 和类别编号，路径相对 CSV 文件。泄漏检查必须提供 `fold`，可选 `group_id` 用于检查同一主体跨折。
+- 优先读取运行目录内冻结的 CSV；旧版 MNIST 实验使用官方训练集，在 `data/analysis_cache` 缓存原图。自定义图片传入 `manifest=images.csv`，使用唯一的字符串或整数 ID 和非负整数类别编号，路径相对 CSV 文件。泄漏检查必须提供 `fold`，可选 `group_id` 用于检查同一主体跨折。
 
 ```csv
 sample_id,filepath,target,fold,group_id
@@ -591,7 +665,7 @@ sample_id,filepath,target,fold,group_id
 ```
 
 - `duplicates` 检查 RGB 像素完全相同的图片，`leakage` 检查跨折重复图片和主体。MNIST 要指定与训练时一致的折数和划分种子。可选 `similarity` 配合一个固定权重，按余弦相似度检查最近邻，耗时随样本数平方增长，候选结果需人工核实。
-- `embeddings` 将样本 ID、特征、二维坐标写入 `features.npz`，支持 `method=pca`、`tsne` 或 `umap`。[特征提取](source/analysis/embeddings.py) 默认按 MNIST 预处理并取最后一个线性层的输入。更换任务时应适配预处理、特征层和模型配置。
+- `embeddings` 将样本 ID、特征、二维坐标写入 `features.npz`，支持 `method=pca`、`tsne` 或 `umap`。[特征提取](source/analysis/embeddings.py) 使用 `CSVImages` 预处理并取最后一个线性层的输入。更换任务时应适配预处理、特征层和模型配置。
 
 ## 迁移到新任务
 
@@ -600,6 +674,9 @@ sample_id,filepath,target,fold,group_id
 | 文件 | 职责 | 配置 |
 |---|---|---|
 | [optimizer.py](source/engine/optimizer.py) | 可训练参数、参数分组和优化器 | `configs/optimizer/` |
+| [manifest.py](source/dataset/components/manifest.py) | 读取样本 ID、分折和分组信息 | `data.columns` |
+| [images.py](source/dataset/components/images.py) | 加载 2D、2.5D 和 3D 输入 | `data.input_type`, `data.image_size` |
+| [aggregation.py](source/engine/aggregation.py) | 按整卷聚合分类概率 | `aggregation`, `top_k` |
 | [scheduler.py](source/engine/scheduler.py) | 学习率策略与更新时机 | `configs/scheduler/` |
 | [loss.py](source/engine/loss.py) | 创建损失函数并移到目标设备 | `configs/loss/` |
 | [metrics.py](source/engine/metrics.py) | 根据模型输出和标签累计指标，按需跨进程汇总 | `configs/metric/` |
@@ -609,12 +686,12 @@ sample_id,filepath,target,fold,group_id
 
 ```bash
 python source/train.py optimizer=adamw optimizer.lr=0.0003 scheduler=cosine metric=loss loss.label_smoothing=0.1
-python source/train.py fold=0,3 oof=true metric=loss logger=csv seed=42
+python source/train.py fold=1,3 oof=true metric=loss logger=csv seed=42
 ```
 
 OOF 在主进程加载最佳权重后直接调用 `valid_one_epoch(..., return_predictions=True, sync_dist=False)`，返回指标、预测和标签。它使用完整、未分片的验证折，不受调试批次数限制；`fast_dev_run` 不生成 OOF。普通验证和测试只返回指标。自定义指标实现 `update(loss, logits, targets)` 和 `compute(sync_dist=True)`；`sync_dist=False` 时不得执行跨进程同步。`cv/mean` 是各折主指标的平均值，不代表合并样本后重新计算的 AUC 等非线性指标。
 
-`predict_one_epoch` 和 OOF 共用 `predictions_from_logits`。分类输出 softmax 概率，单目标回归输出原始数值。图像预处理仍针对 MNIST，FiftyOne 错误分析仍需分类概率。
+`predict_one_epoch` 和 OOF 共用 `predictions_from_logits`。分类输出 softmax 概率，单目标回归输出原始数值。FiftyOne 错误分析仍需分类概率。
 
 ## 单模型与多折集成推理
 
@@ -625,15 +702,19 @@ OOF 在主进程加载最佳权重后直接调用 `valid_one_epoch(..., return_p
 python source/inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
 
 # One or several folds
-python source/inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
-python source/inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[1]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[1,2]' input_dir=images
 
 # Explicit checkpoints
-python source/inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
-python source/inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
+python source/inference.py ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt
+python source/inference.py 'ckpt_paths=[logs/cv/fold_1/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
 ```
 
-不传 `input_dir` 时使用官方 MNIST 测试图像。传入目录时递归读取图片，转为 28×28 灰度图并按 MNIST 归一化。`predictions.csv` 包含相对文件名或测试集编号、预测类别和各类概率。
+`cv_dir` 可指向整个实验或单折目录。新数据用 `input_csv` 指定，匹配训练时的模型和输入列，不要求提供折号。已保存的 `fold.csv` 记录训练划分，不是待预测数据。2.5D、3D 或整卷聚合需要 `input_csv`。`input_dir` 是独立的 MNIST 适配器，会转成 28×28 灰度图。两者均不传时，默认 MNIST 示例使用官方测试集。
+
+```bash
+python source/inference.py cv_dir=logs/volumes model=volume input_csv=data/unseen.csv output_file=logs/volumes/predictions.csv
+```
 
 ## 保存、续训与测试
 
@@ -689,7 +770,7 @@ ruff format --check .
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.6.2},
+  version = {0.7.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

@@ -129,6 +129,8 @@ def launch(cfg, execute):
         "paths",
         "train",
         "task",
+        "aggregation",
+        "top_k",
         "ema",
         "ema_decay",
         "swa",

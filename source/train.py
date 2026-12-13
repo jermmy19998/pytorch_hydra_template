@@ -19,6 +19,7 @@ if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 from source import engine
+from source.engine.aggregation import validation_volumes, volume_metrics
 from source.engine.averaging import build_average, update_swa
 from source.engine.callbacks import (
     EarlyStopping,
@@ -104,7 +105,11 @@ def train(cfg: DictConfig):
         epoch = global_step = 0
         dtype = amp_dtype_for(device, options.get("precision", 32))
 
+        weak_labels = False
+
         def record(stage, scores):
+            if weak_labels:
+                scores = {key: value for key, value in scores.items() if key != "acc"}
             if options.check_finite and not all(math.isfinite(value) for value in scores.values()):
                 raise FloatingPointError(f"Non-finite {stage} metrics: {scores}")
             epoch_metrics.update({f"{stage}/{key}": value for key, value in scores.items()})
@@ -118,6 +123,7 @@ def train(cfg: DictConfig):
         def score(loader, stage):
             count = batch_count(loader, batch_limit(options, stage))
             started = perf_counter()
+            grouped = stage == "val" and cfg.aggregation != "none"
             scores = engine.valid_one_epoch(
                 evaluation_model if stage == "val" else model,
                 batches(loader, count, progress, stage),
@@ -126,13 +132,55 @@ def train(cfg: DictConfig):
                 amp_dtype=dtype,
                 meter=meter,
                 task=cfg.task,
+                return_predictions=grouped,
             )
+            if grouped:
+                scores, preds, _ = scores
+                rows = data.data_val.records
+                scores.update(
+                    volume_metrics(
+                        validation_volumes(
+                            rows, preds, cfg.aggregation, cfg.top_k, distributed=True
+                        )
+                    )
+                )
+                if not str(rows[0].get("target", "")):
+                    scores.pop("acc", None)
+                if cfg.metric.monitor == "val/volume_auc" and "volume_auc" not in scores:
+                    raise ValueError(
+                        "Volume AUC requires both binary classes in the validation fold"
+                    )
             if profile:
                 log.info("%s took %.3f s", stage, perf_counter() - started)
             return scores
 
+        if cfg.metric.monitor.startswith("val/volume_") and cfg.aggregation == "none":
+            raise ValueError("Volume metrics require aggregation, e.g. aggregation=mean")
         if cfg.train:
             training.enter_context(setup_stage(data, model, device, "train"))
+            if cfg.aggregation != "none":
+                if (
+                    cfg.task != "classification"
+                    or not getattr(data.data_val, "records", None)
+                    or options.get("overfit_batches")
+                ):
+                    raise ValueError(
+                        "Volume aggregation requires a complete classification CSV validation fold"
+                    )
+                has_labels = {bool(str(r.get("target", ""))) for r in data.rows.values()}
+                if len(has_labels) > 1:
+                    raise ValueError(
+                        "Provide target for every slice or leave all slice labels blank"
+                    )
+                weak_labels = not has_labels.pop()
+                if weak_labels and not cfg.metric.monitor.startswith("val/volume_"):
+                    raise ValueError("Volume-only labels require a volume monitor")
+            elif getattr(data, "external", False) and not all(
+                str(r.get("target", "")) for r in data.rows.values()
+            ):
+                raise ValueError(
+                    "Missing target; use aggregation and volume_target for weak supervision"
+                )
         if primary:
             run = run_metadata(cfg)
             if cfg.train and not options.get("fast_dev_run"):
@@ -326,6 +374,8 @@ def train(cfg: DictConfig):
                     task=cfg.task,
                     loader=data.oof_dataloader() if hasattr(data, "oof_dataloader") else None,
                     fold=cfg.data.fold,
+                    aggregation=cfg.aggregation,
+                    top_k=cfg.top_k,
                     batch_size=data.batch_size_per_device,
                     path=Path(cfg.paths.output_dir) / "oof.csv",
                 )
@@ -343,7 +393,10 @@ def train(cfg: DictConfig):
                     if "fold" in state.get("data", {}):
                         data.load_state_dict(state["data"])
                     del state
-                record("test", score(data.test_dataloader(), "test"))
+                if getattr(data, "external", False):
+                    record("val", score(data.val_dataloader(), "val"))
+                else:
+                    record("test", score(data.test_dataloader(), "test"))
         return metrics, {
             "cfg": cfg,
             "model": model,
@@ -374,6 +427,9 @@ def main(cfg: DictConfig) -> float | None:
             "checkpoints/*.ckpt",
             "fold_*/checkpoints/*.ckpt",
             "checkpoints.json",
+            "fold.csv",
+            "fold_*/fold.csv",
+            "evaluation.json",
             "oof.csv",
             "csv/metrics.csv",
             "repro/*.zip",

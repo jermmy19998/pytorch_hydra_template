@@ -40,6 +40,8 @@ def _replay(config, manifest):
     job.replay_checks = {
         key: manifest.get(key) for key in ("data_sha256", "parent_checkpoint_sha256", "world_size")
     }
+    if manifest.get("fold_sha256"):
+        job.data.fold_csv = "${oc.env:PROJECT_ROOT}/fold.csv"
     job.parallel = False
     job.data.folds = None
     job.run_id = "replay_${now:%Y%m%d_%H%M%S_%f}"
@@ -82,6 +84,14 @@ def save_snapshot(cfg, data, device, world_size):
         },
         "data_sha256": data.fingerprint() if hasattr(data, "fingerprint") else None,
     }
+    if getattr(data, "rows", None):
+        from source.dataset.components.manifest import csv_bytes, write_rows
+
+        files["fold.csv"] = csv_bytes(data.rows)
+        manifest["fold_sha256"] = hashlib.sha256(files["fold.csv"]).hexdigest()
+        dest = Path(cfg.paths.output_dir) / "fold.csv"
+        if dest.resolve() != Path(cfg.data.fold_csv).resolve():
+            write_rows(data.rows, dest, overwrite=True)
     if cfg.get("ckpt_path"):
         with open(cfg.ckpt_path, "rb") as f:
             manifest["parent_checkpoint_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()

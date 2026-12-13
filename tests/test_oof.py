@@ -250,3 +250,164 @@ def test_scalar_regression_oof_and_inference(tiny_mnist, tmp_path):
         config = compose(config_name="inference", overrides=[*opts, f"cv_dir={tmp_path}"])
         assert inference(config).shape == (32,)
         assert set(rows(tmp_path / "predictions.csv")[0]) == {"sample_id", "prediction"}
+
+
+def test_csv_volume_pipeline(cfg_train, tmp_path):
+    from zipfile import ZipFile
+
+    from hydra import compose, initialize
+
+    from source.analyze import analyze
+    from source.dataset.components.manifest import read_rows
+    from source.inference import checkpoint_paths
+
+    manifest = tmp_path / "custom.csv"
+    run = tmp_path / "run"
+    with manifest.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["uid", "image", "cv", "volume_id", "slice_id", "volume_target"])
+        for v in range(5):
+            for z in (1, 0):
+                name = f"v{v}_{z}.png"
+                Image.new("L", (12, 12), color=v * 35 + z).save(tmp_path / name)
+                writer.writerow([f"{v:02}_{z}", name, "A" if v < 2 else 7, f"V{v}", z, v % 2])
+    original = manifest.read_bytes()
+    configure(cfg_train, tmp_path, "all")
+    cfg_train.paths.output_dir = str(run)
+    cfg_train.data.fold_csv = str(manifest)
+    cfg_train.data.columns.sample_id = "uid"
+    cfg_train.data.columns.filepath = "image"
+    cfg_train.data.columns.fold = "cv"
+    cfg_train.data.input_type = "2.5d"
+    cfg_train.model.net.input_size = 2352
+    cfg_train.model.net.output_size = 2
+    cfg_train.metric.monitor = "val/volume_acc"
+    cfg_train.aggregation = "topk_mean"
+    cfg_train.top_k = 1
+    scores, _ = train(cfg_train)
+    assert manifest.read_bytes() == original
+    assert "oof/acc" not in scores and "val/acc" not in scores
+    assert len(rows(run / "oof_volume.csv")) == 5
+    assert len(rows(run / "oof.csv")) == 10
+    assert {r["target"] for r in rows(run / "oof.csv")} == {""}
+    assert len(rows(run / "fold_A/oof.csv")) == 4
+    assert len(rows(run / "fold_7/oof.csv")) == 6
+    summary = json.loads((run / "cv_summary.json").read_text())
+    assert summary["complete"] and summary["volumes"] == 5
+    saved = read_rows(run / "fold.csv")
+    assert saved["00_0"]["fold"] == "A"
+    with ZipFile(next((run / "fold_A/repro").glob("*.zip"))) as archive:
+        assert archive.read("fold.csv") == (run / "fold.csv").read_bytes()
+    with initialize(version_base="1.3", config_path="../configs"):
+        cfg = compose(
+            config_name="analyze",
+            overrides=[
+                "mode=oof",
+                "level=volume",
+                "launch=false",
+                f"cv_dir={run}",
+                f"paths.output_dir={tmp_path}/result",
+            ],
+        )
+        report = analyze(cfg)
+        assert report["results"]["prediction"]["accuracy"] == summary["oof_volume_acc"]
+        assert Path(rows(tmp_path / "result/samples.csv")[0]["viewer"]).is_file()
+        cfg.level = "slice"
+        with pytest.raises(ValueError, match="slice labels"):
+            analyze(cfg)
+        opts = [
+            f"cv_dir={run}",
+            f"input_csv={run}/fold.csv",
+            "model.net.output_size=2",
+            "model.net.input_size=2352",
+            f"output_file={tmp_path}/pred.csv",
+            "folds=[A]",
+        ]
+        job = compose(config_name="inference", overrides=opts)
+        assert len(checkpoint_paths(job)) == 1
+        assert inference(job).shape == (10, 2)
+        assert len(rows(tmp_path / "pred_volume.csv")) == 5
+        (run / "fold.csv").write_text((run / "fold.csv").read_text().replace("V1", "V9"))
+        with pytest.raises(ValueError, match="changed"):
+            checkpoint_paths(job)
+        with pytest.raises(ValueError, match="changed"):
+            analyze(cfg)
+
+
+def test_fold_csv_generation_and_protection(tmp_path):
+    from source.dataset.components.manifest import check_groups, read_rows, write_rows
+    from source.gen_fold import generate
+
+    samples = {i: {"sample_id": i, "target": i % 2, "group_id": str(i // 2)} for i in range(24)}
+    generate(samples, 3, 1, 42, "auto")
+    path = tmp_path / "fold.csv"
+    write_rows(samples, path)
+    saved = read_rows(path)
+    assert {r["fold"] for r in saved.values()} == {1, 2, 3}
+    with pytest.raises(FileExistsError):
+        write_rows(samples, path)
+    with pytest.raises(ValueError, match="already"):
+        generate(saved, 2, 1, 0, "auto")
+    saved[0]["fold"] = "different"
+    with pytest.raises(ValueError, match="leakage"):
+        check_groups(saved)
+    path.write_text("sample_id,fold\nfoo,1\nfoo,2\n")
+    with pytest.raises(ValueError, match="Duplicate"):
+        read_rows(path)
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [("mean", 0.4), ("max", 0.8), ("topk_mean", 0.55), ("vote", 1 / 3), ("weighted_mean", 0.8)],
+)
+def test_volume_pooling(method, expected):
+    from source.engine.aggregation import pool
+
+    probs = pool([[0.9, 0.1], [0.2, 0.8], [0.7, 0.3]], method, 2, [0, 1, 0])
+    assert probs[1] == pytest.approx(expected)
+    assert probs.sum() == pytest.approx(1)
+
+
+def test_volume_segmentation_reconstruction(tmp_path):
+    import numpy as np
+    from hydra import compose, initialize
+
+    from source.analyze import analyze
+
+    with initialize(version_base="1.3", config_path="../configs"):
+        review = compose(
+            config_name="analyze",
+            overrides=[
+                "launch=false",
+                f"manifest={tmp_path}/masks.csv",
+                f"paths.output_dir={tmp_path}/analysis",
+            ],
+        )
+    from source.analysis.segmentation import mask_metrics
+
+    a = np.zeros((3, 6, 7), dtype=np.uint8)
+    a[0, 3, 3] = 1
+    b = np.roll(a, 1, axis=0)
+    metrics = mask_metrics(a, b, [2, 1, 1], 1)
+    assert metrics["hd95"] == 2 and metrics["surface_dice"] == 0
+    assert mask_metrics(a, a, [2, 1, 1], 0)["dice"] == 1
+    assert mask_metrics(a, b * 0, None, 0)["hd95"] is None
+    review.mode = "segmentation"
+    review.level = "volume"
+    review.cv_dir = None
+    review.spacing = [2, 1, 1]
+    for key, arr in [("mask", a), ("pred", b)]:
+        np.save(tmp_path / f"{key}.npy", arr)
+        for z, item in enumerate(arr):
+            Image.fromarray(item).save(tmp_path / f"{key}{z}.png")
+    csv_path = Path(review.manifest)
+    csv_path.write_text("sample_id,fold,mask_path,prediction_path\nv,4,mask.npy,pred.npy\n")
+    direct = analyze(review)
+    csv_path.write_text(
+        "sample_id,fold,volume_id,slice_id,mask_path,prediction_path\n"
+        + "".join(f"s{z},4,v,{z},mask{z}.png,pred{z}.png\n" for z in [2, 0, 1])
+    )
+    assert analyze(review) == direct
+    csv_path.write_text(csv_path.read_text().replace("s1,4,v,1", "s1,4,v,5"))
+    with pytest.raises(ValueError, match="missing slices"):
+        analyze(review)

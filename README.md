@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.6.2</h1>
+<h1 align="center">PyTorch Hydra Template · v0.7.0</h1>
 
 <div align="center">
 
@@ -26,6 +26,8 @@
 </div>
 
 A native PyTorch + Hydra template for single-device training, distributed training and cross-validation. 🚀
+
+[Use existing CSV folds](#csv-folds-and-volume-review) or generate a split once. Train on 2D images, neighboring slices (2.5D) or native 3D volumes, then review out-of-fold (OOF) predictions by sample or volume.
 
 > **Attribution:** This project is adapted from [ashleve/lightning-hydra-template](https://github.com/ashleve/lightning-hydra-template) and retains the upstream [MIT license and copyright notice](LICENSE). This native PyTorch version is maintained independently. Its releases are not upstream releases.
 
@@ -70,15 +72,15 @@ python -m pip install -e ".[swanlab,fiftyone]"
 ```bash
 python -m pip check
 python source/train.py --help
-python source/train.py debug=fdr
-python source/train.py trainer.max_epochs=1 logger=csv seed=0
+python source/train.py debug=fdr data.fold_csv=null
+python source/train.py data.fold_csv=null trainer.max_epochs=1 logger=csv seed=0
 ```
 
 Dependencies and CLI entry points are defined in `pyproject.toml`. Reinstall the editable package after moving the checkout. The installed commands `train_command`, `inference_command` and `analyze_command` also work outside the repository.
 
-The first run downloads MNIST into `data/`. Defaults: CPU, 10 epochs, batch size 128, Adam LR 0.001. The official training set supplies 55,000 training and 5,000 validation images; all 10,000 official test images stay separate. Use `data.split=legacy` only to reproduce the older pooled split.
+With `data.fold_csv=null`, the example ignores any local fold table. The first run downloads MNIST into `data/`. Defaults: CPU, 10 epochs, batch size 128, Adam LR 0.001. The official training set supplies 55,000 training and 5,000 validation images; all 10,000 official test images stay separate. Use `data.split=legacy` only to reproduce the older pooled split. For NIfTI files, install `python -m pip install -e ".[volumes]"`. NPY needs no extra package.
 
-## Training options in v0.6.2
+## Training options in v0.7.0
 
 `task=classification` is the default. `task=regression` predicts a single number with MSE and MAE by default. The example treats the digit as a numeric target. Replace the data in [dataset.py](source/dataset/dataset.py); [loader.py](source/dataset/loader.py) handles loaders and samplers. Regression uses shuffled folds, not class stratification.
 
@@ -131,12 +133,13 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
 ```text
   task                  classification (default) | regression (scalar)
   data                  mnist (default)
-  model                 mnist (default)
+  model                 mnist (default) | volume (3D)
   trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
   optimizer             adam (default) | adamw
   scheduler             plateau (default) | cosine; use '~scheduler' to disable
   loss                  cross_entropy (classification) | mse (regression default) | mae
   metric                accuracy (classification) | loss | mae (regression default) | rmse
+                        volume_acc | volume_auc (binary) | volume_loss
   callbacks             default | none | model_checkpoint | early_stopping |
                         model_summary | rich_progress_bar
   logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -167,13 +170,15 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
   tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
   task_name             string (train); controls the log filename
   run_id                string (generated from time, model, metric, seed, LR and batch size)
-  fold                  omit for the standard split | 2 | 0,3 | all (examples)
-                        IDs must be unique integers from 0 to data.num_folds - 1
-  data.folds            null (default) | all | list, e.g. 'data.folds=[0,3]'
+  fold                  1 | 1,3 | A,B | all; default all with CSV, standard otherwise
+                        CSV IDs are used as written; legacy MNIST without CSV uses 0..K-1
+  data.folds            null (default) | all | list, e.g. 'data.folds=[1,3]'
   data.fold             null (default) | one ID; legacy layout without fold_N/
                         Choose only one of fold, data.fold and data.folds.
-  data.num_folds        integer >= 2 (5)
+  data.num_folds        integer >= 2 (5); only for legacy MNIST without CSV
   data.fold_seed        integer (42); keep fixed across folds
+  aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
+  top_k                 positive integer (5); topk_mean uses up to this many slices
   parallel              bool (false); one fold per visible GPU, no torchrun or DDP
   oof                   null (auto: on only for fold training) | true | false
                         Requires fold training when true. Does not toggle epoch validation.
@@ -187,6 +192,15 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
 
 ```text
   data.data_dir              directory (paths.data_dir)
+  data.fold_csv              auto (data_dir/fold.csv) | CSV path | null (legacy MNIST)
+  data.image_root            path for relative images (default: CSV directory)
+  data.input_type            2d (default) | rgb | 2.5d | 3d
+  data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d)
+  CSV column overrides       null (canonical name) or original header for each key:
+                             data.columns.sample_id, data.columns.filepath, data.columns.fold,
+                             data.columns.target, data.columns.group_id, data.columns.volume_id,
+                             data.columns.slice_id, data.columns.volume_target, data.columns.weight,
+                             data.columns.mask_path, data.columns.prediction_path
   data.batch_size            positive global integer (128), divisible by world size
   data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
   data.split                 official (default) | legacy (pool train and test)
@@ -253,6 +267,7 @@ Expand a section to see the same options as `train.py --help`. Built-in trainer 
   scheduler.T_max           cosine: positive integer (trainer.max_epochs)
   loss.label_smoothing      number in [0,1] (0.0)
   metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+                            val/volume_acc | val/volume_auc | val/volume_loss
   metric.mode               max (accuracy) | min (loss, mae, rmse)
   metric.meter.task         inherits task with metric=loss
   metric.meter._partial_    true (required for the device-aware meter factory)
@@ -411,7 +426,7 @@ Training defaults to `seed=42` (`seed=null` opts out). `data.split_seed` and `da
 
 Use a fresh directory for each run. For each saved run or fold, `run.json` points to the best checkpoint, last checkpoint and `repro/<snapshot_id>.zip`. The native checkpoint's `run` metadata, CSV hyperparameters and SwanLab config share that snapshot ID. Non-debug training captures the working `source/**/*.py`, YAML configs (except `configs/local`), resolved settings, package versions, runtime details and file hashes. Snapshots read files directly from disk at training time, including local edits and new source files. They require neither Git nor GitHub. Treat archives as private: resolved configuration may contain sensitive values.
 
-To replay, replace `YOUR_RUN_ID` (append `/fold_0` for a fold). Use a trusted archive, the same environment and original data. Check `requirements.lock` and `manifest.json` when recreating an environment. The replay uses CSV only and a fresh output directory.
+To replay, replace `YOUR_RUN_ID` (append `/fold_1` for a fold). Use a trusted archive, the same environment and original data. Check `requirements.lock` and `manifest.json` when recreating an environment. The replay uses CSV only and a fresh output directory.
 
 ```bash
 run=logs/YOUR_RUN_ID
@@ -521,9 +536,68 @@ Both `trainer=ddp` and `trainer=ddp_sim` default to `devices: auto`. Set the pro
 
 `LOCAL_RANK` selects the GPU on each machine. `RANK` and `WORLD_SIZE` determine data sharding and global metric aggregation. Only global rank 0 runs Hydra and writes logs and checkpoints. Other workers receive the same resolved configuration. Each trial in a sequential `-m` sweep creates and destroys its own process group. Multi-node runs require consistent code, data, and checkpoint paths across nodes. Only two CPU processes on one machine have been tested so far.
 
-## Stratified K-fold cross-validation
+## CSV folds and volume review
 
-`data.fold=null` keeps the original split. Set a zero-based fold index to use [stratified folds](source/dataset/components/folds.py) instead of `train_val_test_split`. Five folds give 48,000 training and 12,000 validation examples per job. The official 10,000 test examples stay separate. Keep `data.fold_seed=42` fixed across folds; `seed` controls training randomness.
+Pass existing assignments with `data.fold_csv`. Training never re-splits a supplied CSV. The default detects `data/fold.csv` and selects all its folds if `fold` is omitted. Zero, one, sparse numbers, leading zeros and simple string IDs are supported, including unequal sizes. Each row is held out once and used for training in other folds. Keep test images separate. Optional `gen_fold.py` writes `data/fold.csv` from 1 by default (`--start 0` changes numbering) and refuses to overwrite files by default. Without a CSV the legacy MNIST example uses its ordinary split, or writes a zero-based run CSV if a fold is requested.
+
+**Try one fold on CPU.** This example keeps the demo CSV separate from the auto-detected file. Use a fresh run directory each time.
+
+```bash
+test -f data/mnist_cv/fold.csv || python source/gen_fold.py --num-folds 5 --output data/mnist_cv/fold.csv
+mkdir -p logs
+run_dir=$(mktemp -d logs/mnist_demo.XXXXXXXX)
+python source/train.py data.fold_csv=data/mnist_cv/fold.csv fold=1 trainer.accelerator=cpu trainer.max_epochs=1 logger=csv oof=true hydra.run.dir=$run_dir
+python source/analyze.py mode=errors cv_dir=$run_dir/fold_1 launch=false
+```
+
+In the run directory, `fold.csv` freezes the assignments and `evaluation.json` records the evaluation settings. Look in `fold_1/checkpoints/` for weights. `oof.csv` covers only the folds you ran; `oof_volume.csv` contains pooled predictions when volume aggregation is enabled.
+
+```bash
+# Existing folds: no generation or re-splitting
+python source/train.py data.fold_csv=data/fold.csv fold=all
+python source/train.py data.fold_csv=data/custom.csv data.columns.filepath=image data.columns.fold=cv data.columns.target=label fold=A,B
+
+# Optional generation: choose one source and a fresh destination
+python source/gen_fold.py --help
+python source/gen_fold.py --num-folds 5
+python source/gen_fold.py --images data/classes --output data/classes.csv
+python source/gen_fold.py --input images.csv --strategy group --num-folds 4 --output data/groups.csv
+python source/gen_fold.py --input existing.csv --strategy keep --column fold=cv --column filepath=image --output data/imported.csv
+```
+
+For ordinary images provide `filepath,fold,target`; paths are relative to the CSV and can serve as IDs when `sample_id` is omitted. Built-in MNIST needs only `sample_id,fold`. Example slice schema:
+
+```csv
+sample_id,filepath,fold,group_id,volume_id,slice_id,target,volume_target
+S01,a/00.png,1,P1,V1,0,0,1
+S02,a/01.png,1,P1,V1,1,1,1
+S03,b/00.png,3,P2,V2,0,0,0
+S04,b/01.png,3,P2,V2,1,0,0
+```
+
+Use globally unique `volume_id`, numeric `slice_id` and optional `group_id`. Without true slice labels omit the entire `target` column, use `volume_target` for weak supervision and choose a volume monitor. This is not multiple-instance learning; no slice accuracy is reported. Binary max/top-k pool the positive probability; multiclass scores are pooled per class and renormalized. Weighted means require `weight`. Binary volume AUC needs both classes in the validation fold. `oof.csv` retains individual rows; `oof_volume.csv` stores pooled predictions. Use `input_csv` for new images, not as an OOF substitute. Run folders and snapshots contain the CSV and may include private paths and identifiers.
+
+```bash
+# Slice training with volume validation and checkpoint selection
+python source/train.py data.fold_csv=data/slices.csv fold=all aggregation=topk_mean top_k=3 metric=volume_acc model.net.output_size=2 hydra.run.dir=logs/slices
+python source/analyze.py mode=errors level=volume cv_dir=logs/slices launch=false
+python source/analyze.py mode=errors level=slice cv_dir=logs/slices/fold_1 confidence=0.95
+python source/analyze.py mode=leakage data.fold_csv=data/slices.csv launch=false
+python source/inference.py cv_dir=logs/slices input_csv=data/unseen.csv model.net.output_size=2
+
+# Three neighboring slices or a native 3D input
+python source/train.py data.fold_csv=data/slices.csv fold=1 data.input_type=2.5d model.net.input_size=2352 model.net.output_size=2 aggregation=mean metric=volume_auc
+python -m pip install -e '.[volumes]'
+python source/train.py data.fold_csv=data/volumes.csv fold=all model=volume data.input_type=3d 'data.image_size=[32,64,64]' hydra.run.dir=logs/volumes
+python source/analyze.py mode=errors level=volume cv_dir=logs/volumes launch=false
+python source/analyze.py mode=segmentation level=volume manifest=data/masks.csv 'spacing=[2,1,1]' tolerance=1 launch=false
+```
+
+Native 3D uses one `sample_id,filepath,fold,target` row per `[D,H,W]` NPY or optional NIfTI volume. The example resizes to 28³; null preserves native shape and requires equal shapes per batch. 2.5D takes previous/current/next slices in one volume and repeats boundaries. FiftyOne filters preview images. Open `index.html` in the report directory. The `viewer` column in `samples.csv` links to local scrollable HTML with central orthogonal sections and per-slice probability curves when available. Previews are not for measurement.
+
+Segmentation review uses existing discrete `mask_path,prediction_path` masks, not a segmentation training network. Select `mask_class` for multiclass masks. Use aligned native grids and contiguous slice IDs for reconstruction or supply 3D masks. HD95 pools bidirectional surface distances; Surface Dice counts boundary voxels without area weighting. `spacing` uses D,H,W or H,W order; by default NIfTI uses voxel sizes and other files use unit spacing. Two empty masks score Dice 1 and HD95 0. One empty mask yields undefined HD95 and is counted separately.
+
+### Training commands
 
 ```bash
 # All folds on CPU
@@ -533,10 +607,10 @@ python source/train.py fold=all oof=true trainer.accelerator=cpu logger=csv,swan
 python source/train.py fold=2 trainer=gpu oof=true seed=42
 
 # Selected folds, sequential by default
-python source/train.py fold=0,3 oof=true seed=42
+python source/train.py fold=1,3 oof=true seed=42
 
 # One independent fold per visible GPU
-python source/train.py fold=0,3 parallel=true oof=true seed=42
+python source/train.py fold=1,3 parallel=true oof=true seed=42
 
 # All folds on two GPUs, with remaining folds queued
 CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true oof=true seed=42 logger=csv hydra.run.dir=logs/cv
@@ -545,16 +619,16 @@ CUDA_VISIBLE_DEVICES=0,1 python source/train.py fold=all parallel=true oof=true 
 torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp fold=all oof=true seed=42
 
 # Evaluate one fold
-python source/train.py train=false fold=0 ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
+python source/train.py train=false fold=1 ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt
 ```
 
-`fold=0,3` is shorthand for `'data.folds=[0,3]'`. No quotes, brackets or `-m` are needed. `fold=all` uses `data.num_folds` (default: 5). Folds run sequentially by default, on CPU unless you select `trainer=gpu`.
+`fold=1,3` is shorthand for `'data.folds=[1,3]'`. No quotes, brackets or `-m` are needed. `fold=all` reads the IDs from the CSV. Folds run sequentially by default, on CPU unless you select `trainer=gpu`.
 
 The terminal shows one live progress bar and keeps one summary per epoch. Add `callbacks.rich_progress_bar.live=false` to keep only the summaries. Displayed epochs start at 1; CSV epochs and checkpoint filenames still start at 0.
 
 `parallel=true` uses visible CUDA GPUs automatically. Each GPU trains one independent fold at a time and picks up another when free. With one GPU the folds run sequentially. Each fold uses the full `data.batch_size` and has its own model, optimizer, logs and checkpoints under `fold_<id>/`. Do not combine this mode with `torchrun` or `trainer=ddp`: DDP trains the same fold across all GPUs.
 
-Legacy `data.fold=2` writes directly to the run directory. Do not combine it with `fold` or `data.folds`. Resume one fold at a time with matching split settings. Fold training defaults to `oof=true` and skips the separate test set. `oof=false` skips the extra full-fold pass and OOF/CV files, not epoch validation. To evaluate a fold checkpoint on the independent test set, run `train=false fold=0 ckpt_path=...` with the matching fold. Training without folds still tests by default.
+Legacy `data.fold=2` writes directly to the run directory. Do not combine it with `fold` or `data.folds`. Resume one fold at a time with matching split settings. Fold training defaults to `oof=true` and skips the separate test set. `oof=false` skips the extra full-fold pass and OOF/CV files, not epoch validation. To evaluate a fold checkpoint on the independent test set, run `train=false fold=1 ckpt_path=...` with the matching fold. Training without folds still tests by default.
 
 [OOF](source/utils/oof.py) runs the selected checkpoint (final weights if none was saved) on the entire held-out fold on rank zero, except in `fast_dev_run`. The combined `oof.csv` contains original training IDs, folds, targets, predictions and class probabilities. `cv_results.csv` lists fold accuracies and checkpoint paths. `cv_summary.json` reports mean and population standard deviation across folds, pooled sample accuracy and coverage. Partial runs have `complete: false`. Use a new output directory for each experiment.
 
@@ -567,22 +641,22 @@ python -m pip install -e ".[fiftyone]"
 python source/analyze.py --help
 python source/analyze.py mode=dataset
 python source/analyze.py mode=oof cv_dir=logs/cv
-python source/analyze.py mode=errors cv_dir=logs/cv/fold_0 confidence=0.95
+python source/analyze.py mode=errors cv_dir=logs/cv/fold_1 confidence=0.95
 python source/analyze.py mode=mistakes cv_dir=logs/cv
 python source/analyze.py mode=hardness cv_dir=logs/cv
 python source/analyze.py mode=compare runs=logs/a,logs/b
 python source/analyze.py mode=duplicates
 python source/analyze.py mode=leakage data.num_folds=5 data.fold_seed=42
 python source/analyze.py mode=leakage manifest=images.csv launch=false
-python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt similarity=0.995
-python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt method=umap
+python source/analyze.py mode=duplicates ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt similarity=0.995
+python source/analyze.py mode=embeddings ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt method=umap
 ```
 
 Reports are saved under `logs/analyze_<timestamp>/`: `samples.csv` contains the selected samples and available fold snapshot IDs; `summary.json` contains counts and full-run accuracy and confusion matrices (true rows, predicted columns). An empty selection does not open the app. No labels are changed.
 
 - `oof` reads `oof.csv` from a CV root or single fold. `errors` sorts errors by confidence. `mistakes` ranks possible label issues by `1 - P(target)`; `hardness` ranks uncertainty by entropy. These are review scores, not proof of incorrect labels.
 - `compare` displays disagreements only. Runs must match on sample IDs, labels, folds, class count and available data fingerprints. `pred_1`, `pred_2`, etc. follow the command order.
-- By default, analysis uses the official MNIST training pool and caches PNGs once under `data/analysis_cache`. For other images pass `manifest=images.csv`. IDs and labels are nonnegative integer indices. Paths are relative to the CSV. `fold` is required for leakage and `group_id` is optional.
+- Analysis first uses the run CSV when present. Otherwise the built-in example uses the official MNIST training pool and caches PNGs once under `data/analysis_cache`. For other images pass `manifest=images.csv`. IDs can be strings or integers; class labels are nonnegative integers. Paths are relative to the CSV. `fold` is required for leakage and `group_id` is optional.
 
 ```csv
 sample_id,filepath,target,fold,group_id
@@ -591,7 +665,7 @@ sample_id,filepath,target,fold,group_id
 ```
 
 - `duplicates` checks exact RGB pixels. `leakage` checks cross-fold pixel and group matches. For MNIST, specify the **same** fold count and seed as training. Optional `similarity` adds nearest cosine matches from a single checkpoint (quadratic time); inspect candidates manually.
-- `embeddings` saves aligned IDs, vectors and 2D coordinates in `features.npz`. Choose `method=pca`, `tsne` or `umap`. The [feature adapter](source/analysis/embeddings.py) expects MNIST preprocessing and the input to the final linear layer. Adapt it and use matching model settings for other architectures.
+- `embeddings` saves aligned IDs, vectors and 2D coordinates in `features.npz`. Choose `method=pca`, `tsne` or `umap`. The [feature adapter](source/analysis/embeddings.py) uses `CSVImages` and the input to the final linear layer. Adapt it and use matching model settings for other architectures.
 
 ## Adapting to a new task
 
@@ -600,6 +674,9 @@ The model handles the forward pass only. Replace `source/dataset/`, `source/mode
 | File | Responsibility | Configuration |
 |---|---|---|
 | [optimizer.py](source/engine/optimizer.py) | Trainable parameters, parameter groups and optimizer | `configs/optimizer/` |
+| [manifest.py](source/dataset/components/manifest.py) | Read sample IDs, fold assignments and group metadata | `data.columns` |
+| [images.py](source/dataset/components/images.py) | Load 2D, 2.5D and 3D inputs | `data.input_type`, `data.image_size` |
+| [aggregation.py](source/engine/aggregation.py) | Pool classification probabilities by volume | `aggregation`, `top_k` |
 | [scheduler.py](source/engine/scheduler.py) | Learning-rate policy and stepping | `configs/scheduler/` |
 | [loss.py](source/engine/loss.py) | Build the loss on the target device | `configs/loss/` |
 | [metrics.py](source/engine/metrics.py) | Accumulate metrics from model outputs and targets, optionally across ranks | `configs/metric/` |
@@ -609,12 +686,12 @@ The model handles the forward pass only. Replace `source/dataset/`, `source/mode
 
 ```bash
 python source/train.py optimizer=adamw optimizer.lr=0.0003 scheduler=cosine metric=loss loss.label_smoothing=0.1
-python source/train.py fold=0,3 oof=true metric=loss logger=csv seed=42
+python source/train.py fold=1,3 oof=true metric=loss logger=csv seed=42
 ```
 
 On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., return_predictions=True, sync_dist=False)` directly to get scores, predictions and targets. It processes the full unsharded fold regardless of validation batch limits. `fast_dev_run` skips OOF. Normal validation and testing return scores only. Custom meters implement `update(loss, logits, targets)` and `compute(sync_dist=True)`; do not run collectives when `sync_dist=False`. `cv/mean` averages fold scores, not pooled nonlinear metrics such as AUC.
 
-`predict_one_epoch` and OOF share `predictions_from_logits`. Classification uses softmax, scalar regression uses raw values. The MNIST image pipeline is still task-specific. FiftyOne error analysis expects classification probabilities.
+`predict_one_epoch` and OOF share `predictions_from_logits`. Classification uses softmax, scalar regression uses raw values. FiftyOne error analysis expects classification probabilities.
 
 ## Single-model and ensemble inference
 
@@ -625,15 +702,19 @@ On rank zero, OOF loads the selected weights and calls `valid_one_epoch(..., ret
 python source/inference.py cv_dir=logs/cv output_file=logs/cv/predictions.csv
 
 # One or several folds
-python source/inference.py cv_dir=logs/cv 'folds=[0]' input_dir=images
-python source/inference.py cv_dir=logs/cv 'folds=[0,2]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[1]' input_dir=images
+python source/inference.py cv_dir=logs/cv 'folds=[1,2]' input_dir=images
 
 # Explicit checkpoints
-python source/inference.py ckpt_path=logs/cv/fold_0/checkpoints/last.ckpt
-python source/inference.py 'ckpt_paths=[logs/cv/fold_0/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
+python source/inference.py ckpt_path=logs/cv/fold_1/checkpoints/last.ckpt
+python source/inference.py 'ckpt_paths=[logs/cv/fold_1/checkpoints/last.ckpt,logs/cv/fold_2/checkpoints/last.ckpt]' input_dir=images
 ```
 
-Without `input_dir`, inference uses official MNIST test images. A directory is scanned recursively; each image is converted to 28×28 grayscale and normalized like MNIST. `predictions.csv` contains the relative filename or test index, predicted class and probabilities.
+`cv_dir` accepts the run root or a single fold directory. For unseen images, use `input_csv` with the appropriate model and input columns; no fold labels are required. The saved `fold.csv` describes training data, not inference inputs. Use `input_csv` for 2.5D, 3D or volume aggregation. `input_dir` is a separate 28×28 grayscale MNIST adapter. With neither input, the default MNIST example predicts the official test set.
+
+```bash
+python source/inference.py cv_dir=logs/volumes model=volume input_csv=data/unseen.csv output_file=logs/volumes/predictions.csv
+```
 
 ## Checkpoints, resuming, and testing
 
@@ -691,7 +772,7 @@ If you use this native PyTorch template in your research, please cite the versio
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.6.2},
+  version = {0.7.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

@@ -47,6 +47,8 @@ def log_hyperparameters(cfg, model, loggers, run=None):
     )
 
     hparams["data"] = cfg["data"]
+    hparams["aggregation"] = cfg.get("aggregation", "none")
+    hparams["top_k"] = cfg.get("top_k")
     hparams["trainer"] = cfg["trainer"]
 
     hparams["callbacks"] = cfg.get("callbacks")

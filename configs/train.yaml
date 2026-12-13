@@ -37,6 +37,8 @@ data:
   folds: null
 
 # Schedule independent folds on visible GPUs instead of using DDP.
+aggregation: none
+top_k: 5
 parallel: false
 ema: false
 ema_decay: 0.999
@@ -82,12 +84,13 @@ hydra:
       [Presets]
         task                  classification (default) | regression (scalar)
         data                  mnist (default)
-        model                 mnist (default)
+        model                 mnist (default) | volume (3D)
         trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
         optimizer             adam (default) | adamw
         scheduler             plateau (default) | cosine; use '~scheduler' to disable
         loss                  cross_entropy (classification) | mse (regression default) | mae
         metric                accuracy (classification) | loss | mae (regression default) | rmse
+                              volume_acc | volume_auc (binary) | volume_loss
         callbacks             default | none | model_checkpoint | early_stopping |
                               model_summary | rich_progress_bar
         logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
@@ -112,13 +115,15 @@ hydra:
         tags                  string list ([dev]); e.g. 'tags=[baseline,aug]'
         task_name             string (train); controls the log filename
         run_id                string (generated from time, model, metric, seed, LR and batch size)
-        fold                  omit for the standard split | 2 | 0,3 | all (examples)
-                              IDs must be unique integers from 0 to data.num_folds - 1
-        data.folds            null (default) | all | list, e.g. 'data.folds=[0,3]'
+        fold                  1 | 1,3 | A,B | all; default all with CSV, standard otherwise
+                              CSV IDs are used as written; legacy MNIST without CSV uses 0..K-1
+        data.folds            null (default) | all | list, e.g. 'data.folds=[1,3]'
         data.fold             null (default) | one ID; legacy layout without fold_N/
                               Choose only one of fold, data.fold and data.folds.
-        data.num_folds        integer >= 2 (5)
+        data.num_folds        integer >= 2 (5); only for legacy MNIST without CSV
         data.fold_seed        integer (42); keep fixed across folds
+        aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
+        top_k                 positive integer (5); topk_mean uses up to this many slices
         parallel              bool (false); one fold per visible GPU, no torchrun or DDP
         oof                   null (auto: on only for fold training) | true | false
                               Requires fold training when true. Does not toggle epoch validation.
@@ -126,6 +131,15 @@ hydra:
 
       [Dataset and model]
         data.data_dir              directory (paths.data_dir)
+        data.fold_csv              auto (data_dir/fold.csv) | CSV path | null (legacy MNIST)
+        data.image_root            path for relative images (default: CSV directory)
+        data.input_type            2d (default) | rgb | 2.5d | 3d
+        data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d)
+        CSV column overrides       null (canonical name) or original header for each key:
+                                   data.columns.sample_id, data.columns.filepath, data.columns.fold,
+                                   data.columns.target, data.columns.group_id, data.columns.volume_id,
+                                   data.columns.slice_id, data.columns.volume_target, data.columns.weight,
+                                   data.columns.mask_path, data.columns.prediction_path
         data.batch_size            positive global integer (128), divisible by world size
         data.train_val_test_split  three counts ([55000,5000,10000]); standard split only
         data.split                 official (default) | legacy (pool train and test)
@@ -180,6 +194,7 @@ hydra:
         scheduler.T_max           cosine: positive integer (trainer.max_epochs)
         loss.label_smoothing      number in [0,1] (0.0)
         metric.monitor            val/acc | val/loss | val/mae | val/rmse | custom val/<key>
+                                  val/volume_acc | val/volume_auc | val/volume_loss
         metric.mode               max (accuracy) | min (loss, mae, rmse)
         metric.meter.task         inherits task with metric=loss
         metric.meter._partial_    true (required for the device-aware meter factory)

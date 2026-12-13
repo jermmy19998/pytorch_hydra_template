@@ -1,0 +1,100 @@
+"""One definition of volume probabilities for validation, OOF, inference and review."""
+
+from collections import defaultdict
+
+import numpy as np
+
+from source.dataset.components.manifest import identifier
+
+
+def pool(values, method, k, weights=None):
+    p = np.asarray(values, dtype=np.float64)
+    if (
+        p.ndim != 2
+        or p.shape[1] < 2
+        or not np.isfinite(p).all()
+        or np.any(p < 0)
+        or not np.allclose(p.sum(1), 1, atol=1e-4)
+    ):
+        raise ValueError("Aggregation requires classification probabilities")
+    if method == "mean":
+        return p.mean(0)
+    if method == "weighted_mean":
+        w = np.array(weights, dtype=float)
+        if w.shape != (len(p),) or not np.isfinite(w).all() or np.any(w < 0) or not w.sum():
+            raise ValueError(
+                "Provide finite nonnegative weight values with positive sum per volume"
+            )
+        return np.average(p, axis=0, weights=w)
+    if method == "vote":
+        return np.bincount(p.argmax(1), minlength=p.shape[1]) / len(p)
+    if method not in ("max", "topk_mean") or type(k) != int or k < 1:
+        raise ValueError("Use mean, max, topk_mean, weighted_mean or vote and positive top_k")
+    n = 1 if method == "max" else k
+    best = np.sort(p, axis=0)[-n:].mean(0)
+    if len(best) == 2:
+        return np.array([1 - best[1], best[1]])
+    return best / best.sum()
+
+
+def aggregate(records, probabilities, method, k=5, *, labeled=True):
+    groups = defaultdict(list)
+    for row, values in zip(records, probabilities, strict=True):
+        key = identifier(row.get("volume_id"))
+        groups[key].append((row, values))
+    output = {}
+    for key, items in groups.items():
+        rows, probs = zip(*items, strict=True)
+        folds = {r.get("fold") for r in rows}
+        slices = [int(r["slice_id"]) for r in rows if str(r.get("slice_id", "")) != ""]
+        if len(folds) != 1 or (len(rows) > 1 and len(set(slices)) != len(rows)):
+            raise ValueError(f"Cross-fold or missing/duplicate slice in volume {key}")
+        p = pool(probs, method, k, [r.get("weight") for r in rows])
+        y = None
+        if labeled:
+            targets = {
+                int(r["volume_target"]) for r in rows if str(r.get("volume_target", "")) != ""
+            }
+            if (
+                len(targets) != 1
+                or not 0 <= next(iter(targets)) < len(p)
+                or any(str(r.get("volume_target", "")) == "" for r in rows)
+            ):
+                raise ValueError(f"Expected one consistent volume_target for {key}")
+            y = targets.pop()
+        output[key] = {
+            "fold": folds.pop(),
+            "target": y,
+            "probs": p.tolist(),
+            "prediction": int(p.argmax()),
+            "num_slices": len(rows),
+        }
+    return output
+
+
+def volume_metrics(volumes):
+    rows = list(volumes.values())
+    y = np.array([r["target"] for r in rows])
+    p = np.array([r["probs"] for r in rows])
+    scores = {
+        "volume_acc": float((p.argmax(1) == y).mean()),
+        "volume_loss": float(-np.log(np.clip(p[np.arange(len(y)), y], 1e-15, 1)).mean()),
+    }
+    if p.shape[1] == 2 and len(set(y)) == 2:
+        from sklearn.metrics import roc_auc_score
+
+        scores["volume_auc"] = float(roc_auc_score(y, p[:, 1]))
+    return scores
+
+
+def validation_volumes(rows, predictions, method, k, *, distributed=False):
+    import torch.distributed as dist
+
+    values = predictions.tolist()
+    if distributed and dist.is_initialized():
+        shards = [None] * dist.get_world_size()
+        dist.all_gather_object(shards, values)
+        values = [shards[i % len(shards)][i // len(shards)] for i in range(sum(map(len, shards)))]
+    if len(values) != len(rows):
+        raise ValueError("Volume evaluation requires the complete validation fold in sample order")
+    return aggregate(rows, values, method, k)

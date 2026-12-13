@@ -7,6 +7,13 @@ defaults:
 
 task_name: analyze
 mode: dataset
+level: sample
+aggregation: auto
+top_k: null
+spacing: null
+tolerance: 1.0
+mask_class: null
+fold: null
 cv_dir: null
 runs: null
 manifest: null
@@ -22,6 +29,11 @@ seed: 42
 hydra:
   help:
     header: |
+      level=sample|slice|volume; fold=1 or a CSV fold name (default: all available).
+      data.fold_csv=auto|PATH; manifest=PATH overrides the run CSV. Map data.columns.FIELD=HEADER.
+      aggregation=auto|mean|max|topk_mean|vote|weighted_mean; top_k defaults to the run or 5.
+      mode=segmentation manifest=fold.csv level=volume requires mask_path,prediction_path.
+      spacing=[D,H,W] or [H,W] in array order, tolerance=1.0, mask_class=null (binary) or label ID.
       Review classification samples with FiftyOne. Use launch=false for local reports only.
       python source/analyze.py mode=dataset
       python source/analyze.py mode=oof cv_dir=logs/cv

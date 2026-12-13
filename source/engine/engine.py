@@ -177,6 +177,8 @@ def valid_one_epoch(
 
     scores = metrics.compute(sync_dist=sync_dist)
     if return_predictions:
+        if not predictions:
+            return scores, torch.empty(0), torch.empty(0)
         return scores, torch.cat(predictions), torch.cat(labels)
     return scores
 

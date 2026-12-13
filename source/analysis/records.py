@@ -11,6 +11,7 @@ from PIL import Image
 from torchvision.datasets import MNIST
 
 from source.dataset.components.folds import stratified_indices
+from source.dataset.components.manifest import fold_id, identifier, read_rows
 
 
 def read_oof(directory):
@@ -23,14 +24,12 @@ def read_oof(directory):
         if not columns or columns != [f"prob_{i}" for i in range(len(columns))]:
             raise ValueError("Expected consecutive prob_0 ... prob_N columns")
         for row in reader:
-            idx, fold = int(row["sample_id"]), int(row["fold"])
-            target, pred = int(row["target"]), int(row["prediction"])
+            idx, fold = identifier(row["sample_id"]), fold_id(row["fold"])
+            target, pred = (int(row["target"]) if row["target"] else None), int(row["prediction"])
             probs = [float(row[k]) for k in columns]
             if (
                 idx in rows
-                or idx < 0
-                or fold < 0
-                or not 0 <= target < len(probs)
+                or (target is not None and not 0 <= target < len(probs))
                 or not 0 <= pred < len(probs)
                 or not all(0 <= p <= 1 for p in probs)
                 or not math.isclose(sum(probs), 1, abs_tol=1e-4)
@@ -51,7 +50,7 @@ def read_oof(directory):
                 "prediction": pred,
                 "confidence": probs[pred],
                 "correct": pred == target,
-                "label_error": 1 - probs[target],
+                "label_error": 1 - probs[target] if target is not None else None,
                 "entropy": -sum(p * math.log(p) for p in probs if p),
                 "snapshot_id": reports[fold].get("snapshot_id"),
                 "data_sha256": reports[fold].get("data_sha256"),
@@ -62,31 +61,41 @@ def read_oof(directory):
     return rows
 
 
-def read_manifest(path):
-    path = Path(path).resolve()
+def image_records(rows):
     records = {}
-    with path.open(newline="", encoding="utf-8-sig") as file:
-        for row in csv.DictReader(file):
-            idx = int(row["sample_id"])
-            image = (path.parent / row["filepath"]).resolve()
-            if idx < 0 or idx in records or not image.is_file():
-                raise ValueError(f"Invalid image or duplicate sample {idx}: {image}")
-            records[idx] = {
-                "filepath": str(image),
-                "target": int(row["target"]),
-                "fold": int(row["fold"]) if row.get("fold") else None,
-                "group_id": row.get("group_id") or None,
-            }
-    if not records:
-        raise ValueError("Empty image manifest")
+    for idx, row in rows.items():
+        if not row.get("filepath") or not Path(row["filepath"]).is_file():
+            raise ValueError(f"Invalid image for sample {idx}")
+        record = {
+            k: row[k]
+            for k in ("filepath", "group_id", "volume_id", "volume_target", "slice_id", "weight")
+            if row.get(k)
+        }
+        record["target"] = int(row["target"]) if row.get("target") else None
+        record["fold"] = row.get("fold") if row.get("fold") != "" else None
+        records[idx] = record
     return records
 
 
-def mnist_records(cfg, ids):
+def read_manifest(path):
+    return image_records(read_rows(path, require_fold=False))
+
+
+def mnist_records(cfg, ids, table=None):
     """OOF indices address the official training pool, not the legacy 70k split."""
     pool = MNIST(cfg.data.data_dir, train=True, download=True)
     folds = [None] * len(pool)
-    if cfg.mode == "leakage":
+    if table:
+        for idx, row in table.items():
+            if (
+                type(idx) is not int
+                or not 0 <= idx < len(pool)
+                or (row.get("target") and int(row["target"]) != int(pool.targets[idx]))
+            ):
+                raise ValueError(f"Invalid MNIST sample {idx}")
+            folds[idx] = row["fold"]
+        ids = list(table) if ids is None else ids
+    elif cfg.mode == "leakage":
         for fold in range(cfg.data.num_folds):
             _, held_out = stratified_indices(
                 pool.targets, fold, cfg.data.num_folds, cfg.data.fold_seed
@@ -106,6 +115,15 @@ def mnist_records(cfg, ids):
         records[idx] = {
             "target": int(pool.targets[idx]),
             "fold": folds[idx],
+            **(
+                {
+                    key: table[idx][key]
+                    for key in ("group_id", "volume_id", "slice_id", "volume_target", "weight")
+                    if table[idx].get(key)
+                }
+                if table
+                else {}
+            ),
             "filepath": str(path),
         }
     return records
@@ -115,11 +133,20 @@ def mark_duplicates(records, leakage):
     """Group exact decoded pixel matches and optional subject IDs across folds."""
     groups = defaultdict(list)
     for idx, record in records.items():
-        if leakage and (record["fold"] is None or record["fold"] < 0):
+        if leakage and record["fold"] is None:
             raise ValueError("Leakage analysis requires a non-negative fold for every sample")
-        with Image.open(record["filepath"]) as image:
-            digest = hashlib.sha256(str(image.size).encode())
-            digest.update(image.convert("RGB").tobytes())
+        if record["filepath"].lower().endswith((".npy", ".nii", ".nii.gz")):
+            from source.dataset.components.images import plane, read_array
+
+            a = plane(record) if record.get("slice_id") else read_array(record["filepath"])
+            digest = hashlib.sha256(str(a.shape).encode())
+            digest.update(a.tobytes())
+        else:
+            with Image.open(record["filepath"]) as image:
+                digest = hashlib.sha256(str(image.size).encode())
+                digest.update(image.convert("RGB").tobytes())
+        if leakage and record.get("volume_id"):
+            groups["volume", record["volume_id"]].append(idx)
         groups["pixels", digest.hexdigest()].append(idx)
         if leakage and record.get("group_id"):
             groups["subject", record["group_id"]].append(idx)

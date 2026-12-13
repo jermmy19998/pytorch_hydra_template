@@ -20,10 +20,13 @@ else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
 from source import engine
+from source.dataset.components.images import CSVImages
+from source.dataset.components.manifest import check_groups, digest, fold_id, read_rows
 from source.dataset.components.transforms import mnist_transforms
+from source.engine.aggregation import aggregate
 from source.engine.checkpoint import load_weights
 from source.utils.builders import build_device
-from source.utils.oof import write_predictions
+from source.utils.oof import write_predictions, write_volumes
 from source.utils.precision import amp_dtype_for
 
 log = logging.getLogger(__name__)
@@ -76,17 +79,37 @@ def checkpoint_paths(cfg):
         index = root / "checkpoints.json"
         if index.is_file():
             available = {
-                int(k): v for k, v in json.loads(index.read_text(encoding="utf-8")).items()
+                fold_id(k): v for k, v in json.loads(index.read_text(encoding="utf-8")).items()
             }
+        elif (root / "run.json").is_file() and not (root / "cv_results.csv").exists():
+            report = json.loads((root / "run.json").read_text(encoding="utf-8"))
+            best = report.get("best_model_path") or report.get("last_model_path")
+            if not best:
+                raise ValueError("No saved checkpoint in run.json")
+            local = root / "checkpoints" / Path(best).name
+            available = {report["fold"]: str(local.resolve()) if local.is_file() else best}
         else:
             with (root / "cv_results.csv").open(newline="", encoding="utf-8") as file:
-                available = {int(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)}
+                available = {
+                    fold_id(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)
+                }
+        if (root / "evaluation.json").is_file() and not (root / "fold.csv").is_file():
+            raise ValueError("Missing saved fold.csv")
+        if (root / "fold.csv").exists():
+            table = read_rows(root / "fold.csv")
+            if (root / "evaluation.json").is_file():
+                expected = json.loads((root / "evaluation.json").read_text())["fold_sha256"]
+                if digest(table) != expected:
+                    raise ValueError("fold.csv has changed since training")
+            known = {r["fold"] for r in table.values()}
+            if not known.issuperset(available):
+                raise ValueError("Checkpoint index disagrees with fold.csv")
         if folds is None:
             folds = list(available)
         if (
             not isinstance(folds, (list, ListConfig))
             or not folds
-            or any(type(f) is not int or not available.get(f) for f in folds)
+            or any(type(f) not in (str, int) or not available.get(f) for f in folds)
         ):
             raise ValueError("Requested folds must have saved checkpoints in the run index")
         paths = [root / available[f] for f in folds]
@@ -110,7 +133,34 @@ def inference(cfg: DictConfig):
     if int(os.environ.get("WORLD_SIZE", "1")) > 1 or cfg.trainer.get("strategy") == "ddp":
         raise ValueError("Use a single process for inference, not torchrun")
     paths = checkpoint_paths(cfg)
-    if cfg.input_dir is not None:
+    settings = {}
+    if cfg.get("cv_dir") and (Path(cfg.cv_dir) / "evaluation.json").is_file():
+        settings = json.loads((Path(cfg.cv_dir) / "evaluation.json").read_text())
+    method = cfg.get("aggregation", "auto")
+    if method == "auto":
+        method = settings.get("aggregation", "none")
+    if method != "none" and cfg.get("task") == "regression":
+        raise ValueError("Volume probability pooling requires classification")
+    if settings.get("input_type", "2d") != "2d" and not cfg.get("input_csv"):
+        raise ValueError("Provide input_csv to preserve the training input type")
+    if method != "none" and not cfg.get("input_csv"):
+        raise ValueError("Volume aggregation requires input_csv or aggregation=none")
+    if cfg.get("input_csv"):
+        if cfg.input_dir:
+            raise ValueError("Choose input_dir or input_csv")
+        rows = read_rows(
+            cfg.input_csv, cfg.data.columns, require_fold=False, root=cfg.data.image_root
+        )
+        if all("fold" in row for row in rows.values()):
+            check_groups(rows)
+        dataset = CSVImages(
+            rows,
+            settings.get("input_type", cfg.data.input_type),
+            settings.get("image_size", cfg.data.image_size),
+            predict=True,
+        )
+        ids = list(rows)
+    elif cfg.input_dir is not None:
         dataset = InferenceImages(cfg.input_dir)
         ids = dataset.ids
     else:
@@ -127,6 +177,12 @@ def inference(cfg: DictConfig):
     probabilities = ensemble(
         model, loader, paths, device, dtype, cfg.get("task", "classification")
     )
+    if method != "none":
+        k = cfg.get("top_k") if cfg.get("top_k") is not None else settings.get("top_k", 5)
+        volumes = aggregate(rows.values(), probabilities.tolist(), method, k, labeled=False)
+        output = Path(cfg.output_file)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        write_volumes(output.with_name(output.stem + "_volume.csv"), volumes)
     write_predictions(cfg.output_file, ids, probabilities)
     log.info(
         "Wrote %d predictions from %d checkpoint(s) to %s", len(ids), len(paths), cfg.output_file
