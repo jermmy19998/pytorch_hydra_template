@@ -1,0 +1,2 @@
+# Project dependencies are maintained in pyproject.toml.
+-e .[dev,search]

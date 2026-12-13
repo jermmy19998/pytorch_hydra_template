@@ -1,0 +1,3 @@
+neptune:
+  _target_: src.engine.loggers.NeptuneLogger
+  project: username/torch-hydra-template
