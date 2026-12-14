@@ -26,17 +26,22 @@ def _microbatches(loader, accumulation):
         return
     iterator = iter(loader)
     batch = next(iterator, None)
+    step = 0
     while batch is not None:
-        for i in range(accumulation):
-            if i + 1 == accumulation:
-                yield batch, True
-                batch = next(iterator, None)
-                break
+        step += 1
+        if step % accumulation == 0:
+            # Do not advance the loader before an optimizer update or validation.
+            yield batch, True
+            batch = next(iterator, None)
+        else:
             following = next(iterator, None)
             yield batch, following is None
             batch = following
-            if batch is None:
-                return
+
+
+def validate_accumulation(accumulation):
+    if type(accumulation) is not int or accumulation < 1:
+        raise ValueError("accumulate_grad_batches must be a positive integer")
 
 
 def train_one_epoch(
@@ -57,8 +62,7 @@ def train_one_epoch(
     on_update=None,
 ):
     """Average sample losses over each update, including a short final window."""
-    if type(accumulate_grad_batches) is not int or accumulate_grad_batches < 1:
-        raise ValueError("accumulate_grad_batches must be a positive integer")
+    validate_accumulation(accumulate_grad_batches)
     model.train()
     device = torch.device(device)
     adapter = TASKS[task]
@@ -97,28 +101,33 @@ def train_one_epoch(
                 dist.all_reduce(finite, op=dist.ReduceOp.MIN)
             if not finite:
                 raise FloatingPointError(f"Non-finite training loss at batch {step}")
-        if max_grad_norm or check_finite:
-            scaler.unscale_(optimizer)
-            # AMP handles overflow by skipping the update and reducing its scale.
-            if max_grad_norm:
-                nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    max_grad_norm,
-                    error_if_nonfinite=check_finite and not scaler.is_enabled(),
-                )
-            elif not scaler.is_enabled():
-                nn.utils.get_total_norm(
-                    [p.grad for p in model.parameters() if p.grad is not None],
-                    error_if_nonfinite=True,
-                )
-        scale = scaler.get_scale() if scaler.is_enabled() else None
-        scaler.step(optimizer)
-        scaler.update()
-        if on_update and (scale is None or scaler.get_scale() >= scale):
-            on_update()
+        _optimizer_step(model, optimizer, scaler, max_grad_norm, check_finite, on_update)
         if on_batch_end is not None and on_batch_end(step):
             break
     return metrics.compute()
+
+
+def _optimizer_step(model, optimizer, scaler, max_grad_norm, check_finite, on_update):
+    """Clip unscaled gradients and advance EMA/scheduling only after real updates."""
+    if max_grad_norm or check_finite:
+        scaler.unscale_(optimizer)
+        # AMP handles overflow by skipping the update and reducing its scale.
+        if max_grad_norm:
+            nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_grad_norm,
+                error_if_nonfinite=check_finite and not scaler.is_enabled(),
+            )
+        elif not scaler.is_enabled():
+            nn.utils.get_total_norm(
+                [p.grad for p in model.parameters() if p.grad is not None],
+                error_if_nonfinite=True,
+            )
+    scale = scaler.get_scale() if scaler.is_enabled() else None
+    scaler.step(optimizer)
+    scaler.update()
+    if on_update and (scale is None or scaler.get_scale() >= scale):
+        on_update()
 
 
 def predictions_from_logits(logits, task="classification"):

@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.8.0</h1>
+<h1 align="center">PyTorch Hydra Template · v0.8.1</h1>
 
 <div align="center">
 
@@ -830,7 +830,7 @@ If you use this native PyTorch template in your research, please cite the versio
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template}},
   year    = {2026},
-  version = {0.8.0},
+  version = {0.8.1},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

@@ -98,3 +98,36 @@ def validation_volumes(rows, predictions, method, k, *, distributed=False):
     if len(values) != len(rows):
         raise ValueError("Volume evaluation requires the complete validation fold in sample order")
     return aggregate(rows, values, method, k)
+
+
+def validate_labels(cfg, data):
+    """Check supervision before training and return whether only volume labels exist."""
+    volume_monitor = cfg.metric.monitor.startswith("val/volume_")
+    if cfg.aggregation == "none":
+        if volume_monitor:
+            raise ValueError("Volume metrics require aggregation, e.g. aggregation=mean")
+        if (
+            cfg.task in ("classification", "regression")
+            and data.external
+            and not all(str(row.get("target", "")) for row in data.rows.values())
+        ):
+            raise ValueError(
+                "Missing target; use aggregation and volume_target for weak supervision"
+            )
+        return False
+
+    if (
+        cfg.task != "classification"
+        or not data.valid.records
+        or cfg.trainer.get("overfit_batches")
+    ):
+        raise ValueError(
+            "Volume aggregation requires a complete classification CSV validation fold"
+        )
+    labels = {bool(str(row.get("target", ""))) for row in data.rows.values()}
+    if len(labels) > 1:
+        raise ValueError("Provide target for every slice or leave all slice labels blank")
+    weak = not labels.pop()
+    if weak and not volume_monitor:
+        raise ValueError("Volume-only labels require a volume monitor")
+    return weak

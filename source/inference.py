@@ -90,6 +90,22 @@ def suppress_boxes(pred):
     return {k: v[keep] for k, v in pred.items()}
 
 
+def _checkpoint_index(root):
+    """Read a run index, a standalone fold or a legacy CV table."""
+    index = root / "checkpoints.json"
+    if index.is_file():
+        return {fold_id(k): v for k, v in json.loads(index.read_text(encoding="utf-8")).items()}
+    if (root / "run.json").is_file() and not (root / "cv_results.csv").exists():
+        report = json.loads((root / "run.json").read_text(encoding="utf-8"))
+        best = report.get("best_model_path") or report.get("last_model_path")
+        if not best:
+            raise ValueError("No saved checkpoint in run.json")
+        local = root / "checkpoints" / Path(best).name
+        return {report["fold"]: str(local.resolve()) if local.is_file() else best}
+    with (root / "cv_results.csv").open(newline="", encoding="utf-8") as file:
+        return {fold_id(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)}
+
+
 def checkpoint_paths(cfg):
     sources = (cfg.get("ckpt_path"), cfg.get("ckpt_paths"), cfg.get("cv_dir"))
     if sum(value is not None for value in sources) != 1:
@@ -97,29 +113,15 @@ def checkpoint_paths(cfg):
     folds = cfg.get("folds")
     if cfg.get("cv_dir") is not None:
         root = Path(cfg.cv_dir)
-        index = root / "checkpoints.json"
-        if index.is_file():
-            available = {
-                fold_id(k): v for k, v in json.loads(index.read_text(encoding="utf-8")).items()
-            }
-        elif (root / "run.json").is_file() and not (root / "cv_results.csv").exists():
-            report = json.loads((root / "run.json").read_text(encoding="utf-8"))
-            best = report.get("best_model_path") or report.get("last_model_path")
-            if not best:
-                raise ValueError("No saved checkpoint in run.json")
-            local = root / "checkpoints" / Path(best).name
-            available = {report["fold"]: str(local.resolve()) if local.is_file() else best}
-        else:
-            with (root / "cv_results.csv").open(newline="", encoding="utf-8") as file:
-                available = {
-                    fold_id(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)
-                }
-        if (root / "evaluation.json").is_file() and not (root / "fold.csv").is_file():
+        available = _checkpoint_index(root)
+        manifest = root / "fold.csv"
+        settings = root / "evaluation.json"
+        if settings.is_file() and not manifest.is_file():
             raise ValueError("Missing saved fold.csv")
-        if (root / "fold.csv").exists():
-            table = read_rows(root / "fold.csv")
-            if (root / "evaluation.json").is_file():
-                expected = json.loads((root / "evaluation.json").read_text())["fold_sha256"]
+        if manifest.exists():
+            table = read_rows(manifest)
+            if settings.is_file():
+                expected = json.loads(settings.read_text())["fold_sha256"]
                 if digest(table) != expected:
                     raise ValueError("fold.csv has changed since training")
             known = {r["fold"] for r in table.values()}
@@ -161,7 +163,8 @@ def inference(cfg: DictConfig):
     spatial = task in ("segmentation", "detection")
     if settings.get("task", task) != task:
         raise ValueError("Use the same task as the selected run")
-    if spatial and not cfg.get("input_csv"):
+    input_csv = cfg.get("input_csv")
+    if spatial and not input_csv:
         raise ValueError("Spatial tasks require input_csv with one filepath per image")
     transforms = settings.get("transforms", cfg.get("transforms"))
     method = cfg.get("aggregation", "auto")
@@ -169,16 +172,14 @@ def inference(cfg: DictConfig):
         method = settings.get("aggregation", "none")
     if method != "none" and task != "classification":
         raise ValueError("Volume probability pooling requires classification")
-    if settings.get("input_type", "2d") != "2d" and not cfg.get("input_csv"):
+    if settings.get("input_type", "2d") != "2d" and not input_csv:
         raise ValueError("Provide input_csv to preserve the training input type")
-    if method != "none" and not cfg.get("input_csv"):
+    if method != "none" and not input_csv:
         raise ValueError("Volume aggregation requires input_csv or aggregation=none")
-    if cfg.get("input_csv"):
+    if input_csv:
         if cfg.input_dir:
             raise ValueError("Choose input_dir or input_csv")
-        rows = read_rows(
-            cfg.input_csv, cfg.data.columns, require_fold=False, root=cfg.data.image_root
-        )
+        rows = read_rows(input_csv, cfg.data.columns, require_fold=False, root=cfg.data.image_root)
         if all("fold" in row for row in rows.values()):
             check_groups(rows)
         if spatial:
@@ -212,9 +213,7 @@ def inference(cfg: DictConfig):
     device = build_device(cfg.trainer)
     model = hydra.utils.instantiate(cfg.model).to(device)
     dtype = amp_dtype_for(device, cfg.trainer.get("precision", 32))
-    probabilities = ensemble(
-        model, loader, paths, device, dtype, cfg.get("task", "classification")
-    )
+    probabilities = ensemble(model, loader, paths, device, dtype, task)
     if method != "none":
         k = cfg.get("top_k") if cfg.get("top_k") is not None else settings.get("top_k", 5)
         volumes = aggregate(rows.values(), probabilities.tolist(), method, k, labeled=False)

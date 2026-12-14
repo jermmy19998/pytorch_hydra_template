@@ -56,32 +56,20 @@ def print_config_tree(
     resolve: bool = False,
     save_to_file: bool = False,
 ) -> None:
-    """Prints the contents of a DictConfig as a tree structure using the Rich library.
-
-    :param cfg: A DictConfig composed by Hydra.
-    :param print_order: Determines in what order config components are printed. Default is ``("data", "model",
-    "callbacks", "logger", "trainer", "paths", "extras")``.
-    :param resolve: Whether to resolve reference fields of DictConfig. Default is ``False``.
-    :param save_to_file: Whether to export config to the hydra output folder. Default is ``False``.
-    """
+    """Display priority fields first, then the remaining Hydra configuration."""
     tree = rich.tree.Tree(
         Text("CONFIG", style="bold bright_yellow"), style="bright_white", guide_style="bright_cyan"
     )
 
     queue = []
-
-    # add fields from `print_order` to queue
     for field in print_order:
-        queue.append(field) if field in cfg else log.warning(
-            f"Field '{field}' not found in config. Skipping '{field}' config printing..."
-        )
-
-    # add all the other fields to queue (not specified in `print_order`)
-    for field in cfg:
-        if field not in queue:
+        if field in cfg:
             queue.append(field)
-
-    # generate config tree from queue
+        else:
+            log.warning(
+                f"Field '{field}' not found in config. Skipping '{field}' config printing..."
+            )
+    queue.extend(field for field in cfg if field not in print_order)
     for field in queue:
         branch = tree.add(Text(field, style="bold bright_cyan"))
 
@@ -97,10 +85,8 @@ def print_config_tree(
             )
         )
 
-    # print config tree
     print_report(tree)
 
-    # save config tree to file
     if save_to_file:
         with open(Path(cfg.paths.output_dir, "config_tree.log"), "w") as file:
             rich.print(tree, file=file)
@@ -108,11 +94,7 @@ def print_config_tree(
 
 @rank_zero_only
 def enforce_tags(cfg: DictConfig, save_to_file: bool = False) -> None:
-    """Prompts user to input tags from command line if no tags are provided in config.
-
-    :param cfg: A DictConfig composed by Hydra.
-    :param save_to_file: Whether to export tags to the hydra output folder. Default is ``False``.
-    """
+    """Prompt for missing tags outside multirun mode."""
     if not cfg.get("tags"):
         if "id" in HydraConfig().cfg.hydra.job:
             raise ValueError("Specify tags before launching a multirun!")

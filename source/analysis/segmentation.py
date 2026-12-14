@@ -1,6 +1,5 @@
 """Review aligned, discrete masks at native resolution, independent of model architecture."""
 
-import csv
 import itertools
 import json
 
@@ -9,6 +8,7 @@ from scipy import ndimage as ndi
 
 from source.analysis.volumes import normalize, page, review_index
 from source.dataset.components.images import plane, read_array, stacks
+from source.dataset.components.manifest import write_table
 
 
 def mask_metrics(truth, pred, spacing, tolerance):
@@ -145,11 +145,8 @@ def review_masks(cfg, table, out):
             **scores,
         }
     selected = sorted(results, key=lambda k: results[k]["dice"])
-    with (out / "samples.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["sample_id", *results[selected[0]]])
-        writer.writeheader()
-        for key in selected:
-            writer.writerow({"sample_id": key, **results[key]})
+    rows = ({"sample_id": key, **results[key]} for key in selected)
+    write_table(out / "samples.csv", rows, ["sample_id", *results[selected[0]]])
     review_index(out, results, selected)
     summary = {
         "mode": cfg.mode,

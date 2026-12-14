@@ -6,10 +6,15 @@ import yaml
 from hydra.core.config_store import ConfigStore
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
-PRESETS = yaml.safe_load((CONFIG_DIR / "base.yaml").read_text(encoding="utf-8"))
 
 
-TRANSFORMS = yaml.safe_load((CONFIG_DIR / "train.yaml").read_text(encoding="utf-8"))["transforms"]
+def _load(name):
+    return yaml.safe_load((CONFIG_DIR / name).read_text(encoding="utf-8"))
+
+
+PRESETS = _load("base.yaml")
+TRANSFORMS = _load("train.yaml")["transforms"]
+GLOBAL_GROUPS = {"experiment", "task", "debug", "hparams_search", "runtime"}
 
 
 def register():
@@ -19,11 +24,7 @@ def register():
         PRESETS[key]["transforms"] = TRANSFORMS
         store.store(name=key, node=PRESETS[key])
     for group, options in PRESETS["groups"].items():
-        package = (
-            "_global_"
-            if group in {"experiment", "task", "debug", "hparams_search", "runtime"}
-            else None
-        )
+        package = "_global_" if group in GLOBAL_GROUPS else None
         for name, config in options.items():
             store.store(group=group, name=name, node=config, package=package)
 

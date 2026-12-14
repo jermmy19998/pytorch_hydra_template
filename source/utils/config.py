@@ -4,7 +4,7 @@ from functools import wraps
 from itertools import islice
 from typing import Any
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from source.utils import console
 from source.utils.logging import RankedLogger
@@ -12,32 +12,40 @@ from source.utils.logging import RankedLogger
 log = RankedLogger(__name__, rank_zero_only=True)
 
 
+def resolved_job(cfg):
+    """Freeze the full job without the Hydra runtime for workers and snapshots."""
+    job = OmegaConf.masked_copy(cfg, [key for key in cfg if key != "hydra"])
+    return OmegaConf.to_container(job, resolve=True)
+
+
+def resolved_fields(cfg, keys):
+    """Resolve selected fields against the full config before dropping unneeded keys."""
+    result = {}
+    for key in keys:
+        if key in cfg:
+            value = cfg[key]
+            result[key] = (
+                OmegaConf.to_container(value, resolve=True)
+                if OmegaConf.is_config(value)
+                else value
+            )
+    return result
+
+
 def extras(cfg: DictConfig) -> None:
-    """Applies optional utilities before the task is started.
-
-    Utilities:
-        - Ignoring python warnings
-        - Setting tags from command line
-        - Rich config printing
-
-    :param cfg: A DictConfig object containing the config tree.
-    """
-    # return if no `extras` config
+    """Apply optional warning, tag and console settings."""
     if not cfg.get("extras"):
         log.warning("Extras config not found! <cfg.extras=null>")
         return
 
-    # disable python warnings
     if cfg.extras.get("ignore_warnings"):
         log.info("Disabling python warnings! <cfg.extras.ignore_warnings=True>")
         warnings.filterwarnings("ignore")
 
-    # prompt user to input tags from command line if none are provided in the config
     if cfg.extras.get("enforce_tags"):
         log.info("Enforcing tags! <cfg.extras.enforce_tags=True>")
         console.enforce_tags(cfg, save_to_file=True)
 
-    # pretty print config tree using Rich library
     if cfg.extras.get("print_config"):
         log.info("Printing config tree with Rich! <cfg.extras.print_config=True>")
         console.print_config_tree(cfg, resolve=True, save_to_file=True)
@@ -60,12 +68,7 @@ def task_wrapper(task_func: Callable) -> Callable:
 
 
 def get_metric_value(metric_dict: dict[str, Any], metric_name: str | None) -> float | None:
-    """Safely retrieves value of the metric logged in the model.
-
-    :param metric_dict: A dict containing metric values.
-    :param metric_name: If provided, the name of the metric to retrieve.
-    :return: If a metric name was provided, the value of the metric.
-    """
+    """Return the requested sweep objective, if configured."""
     if not metric_name:
         return None
 

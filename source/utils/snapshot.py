@@ -12,6 +12,8 @@ import torch
 import yaml
 from omegaconf import OmegaConf
 
+from source.utils.config import resolved_job
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -54,8 +56,7 @@ def _replay(config, manifest):
 
 def save_snapshot(cfg, data, device, world_size):
     """Capture local source and configuration without consulting version control."""
-    job = OmegaConf.masked_copy(cfg, [k for k in cfg if k != "hydra"])
-    config = OmegaConf.to_container(job, resolve=True)
+    config = resolved_job(cfg)
     files = _sources()
     packages = sorted(
         {

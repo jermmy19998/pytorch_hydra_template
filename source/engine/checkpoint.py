@@ -32,6 +32,8 @@ def resume_signature(cfg, world_size):
     """Compare update semantics before restoring optimizer or random streams."""
     from omegaconf import OmegaConf
 
+    from source.utils.config import resolved_fields
+
     keys = (
         "task",
         "aggregation",
@@ -47,13 +49,7 @@ def resume_signature(cfg, world_size):
         "scheduler",
         "metric",
     )
-    settings = {
-        key: OmegaConf.to_container(cfg[key], resolve=True)
-        if OmegaConf.is_config(cfg[key])
-        else cfg[key]
-        for key in keys
-        if key in cfg
-    }
+    settings = resolved_fields(cfg, keys)
     settings["world_size"] = world_size
     settings["data"] = {k: cfg.data.get(k) for k in ("batch_size", "seed")}
     settings["transforms"] = OmegaConf.to_container(cfg.data.transforms, resolve=True)
@@ -135,6 +131,41 @@ def load_weights(model, path):
     return state
 
 
+def _validate_resume(state, signature, data):
+    previous = state.get("signature")
+    previous_data = previous.get("data", {}) if previous is not None else {}
+    target = previous_data.get("_target_")
+    legacy = target in {
+        "source.dataset.dataset.MNISTDataModule",
+        "source.dataset.mnist_datamodule.MNISTDataModule",
+    }
+    if legacy or target is None:
+        previous_data.pop("_target_", None)
+    # These are the historical defaults, not the current training configuration.
+    if previous is not None and "transforms" not in previous:
+        previous["transforms"] = {
+            "mean": [0.1307],
+            "std": [0.3081],
+            "horizontal_flip": 0.0,
+            "vertical_flip": 0.0,
+            "rgb_mean": None,
+            "rgb_std": None,
+        }
+    if previous is not None and previous != signature:
+        changed = [key for key in previous if previous[key] != signature.get(key)]
+        raise ValueError(f"Resume settings differ: {changed}")
+    if len(state.get("rank_rng", [state])) != (
+        dist.get_world_size() if dist.is_initialized() else 1
+    ):
+        raise ValueError("Resume world size differs")
+    digest = state.get("run", {}).get("data_sha256")
+    if digest and (
+        not hasattr(data, "fingerprint")
+        or (data.fingerprint(legacy=True) if legacy else data.fingerprint()) != digest
+    ):
+        raise ValueError("Resume dataset fingerprint differs")
+
+
 def resume_checkpoint(
     path,
     *,
@@ -158,39 +189,7 @@ def resume_checkpoint(
     if (state.get("monitor", "val/acc"), state.get("mode", "max")) != (monitor, mode):
         raise ValueError("Resume requires the same metric monitor and mode")
     if strict:
-        previous = state.get("signature")
-        legacy = previous is not None and previous.get("data", {}).get("_target_") in {
-            "source.dataset.dataset.MNISTDataModule",
-            "source.dataset.mnist_datamodule.MNISTDataModule",
-        }
-        if (
-            previous
-            and "data" in previous
-            and (legacy or previous["data"].get("_target_") is None)
-        ):
-            previous["data"].pop("_target_", None)
-        if previous is not None and "transforms" not in previous:
-            previous["transforms"] = {
-                "mean": [0.1307],
-                "std": [0.3081],
-                "horizontal_flip": 0.0,
-                "vertical_flip": 0.0,
-                "rgb_mean": None,
-                "rgb_std": None,
-            }
-        if previous is not None and previous != signature:
-            changed = [key for key in previous if previous[key] != signature.get(key)]
-            raise ValueError(f"Resume settings differ: {changed}")
-        if len(state.get("rank_rng", [state])) != (
-            dist.get_world_size() if dist.is_initialized() else 1
-        ):
-            raise ValueError("Resume world size differs")
-        digest = state.get("run", {}).get("data_sha256")
-        if digest and (
-            not hasattr(data, "fingerprint")
-            or (data.fingerprint(legacy=True) if legacy else data.fingerprint()) != digest
-        ):
-            raise ValueError("Resume dataset fingerprint differs")
+        _validate_resume(state, signature, data)
     if state.get("raw_model") is not None:
         model.load_state_dict(state["raw_model"])
     if average is not None:

@@ -13,10 +13,7 @@ from tests.helpers.run_sh_command import run_ddp
 
 
 def test_train_fast_dev_run(cfg_train: DictConfig) -> None:
-    """Run for 1 train and validation step.
-
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
+    """Run for 1 train and validation step."""
     HydraConfig().set_config(cfg_train)
     with open_dict(cfg_train):
         cfg_train.trainer.fast_dev_run = True
@@ -26,10 +23,7 @@ def test_train_fast_dev_run(cfg_train: DictConfig) -> None:
 
 @RunIf(min_gpus=1)
 def test_train_fast_dev_run_gpu(cfg_train: DictConfig) -> None:
-    """Run for 1 train and validation step on GPU.
-
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
+    """Run for 1 train and validation step on GPU."""
     HydraConfig().set_config(cfg_train)
     with open_dict(cfg_train):
         cfg_train.trainer.fast_dev_run = True
@@ -40,10 +34,7 @@ def test_train_fast_dev_run_gpu(cfg_train: DictConfig) -> None:
 @RunIf(min_gpus=1)
 @pytest.mark.slow
 def test_train_epoch_gpu_amp(cfg_train: DictConfig) -> None:
-    """Train 1 epoch on GPU with mixed-precision.
-
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
+    """Train 1 epoch on GPU with mixed-precision."""
     HydraConfig().set_config(cfg_train)
     with open_dict(cfg_train):
         cfg_train.trainer.max_epochs = 1
@@ -54,10 +45,7 @@ def test_train_epoch_gpu_amp(cfg_train: DictConfig) -> None:
 
 @pytest.mark.slow
 def test_train_epoch_double_val_loop(cfg_train: DictConfig) -> None:
-    """Train 1 epoch with validation loop twice per epoch.
-
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
+    """Train 1 epoch with validation loop twice per epoch."""
     HydraConfig().set_config(cfg_train)
     with open_dict(cfg_train):
         cfg_train.trainer.max_epochs = 1
@@ -99,11 +87,7 @@ def test_train_ddp_sim(tmp_path: Path, tiny_mnist) -> None:
 
 @pytest.mark.slow
 def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
-    """Run 1 epoch, finish, and resume for another epoch.
-
-    :param tmp_path: The temporary logging path.
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
+    """Run 1 epoch, finish, and resume for another epoch."""
     with open_dict(cfg_train):
         cfg_train.trainer.max_epochs = 1
 

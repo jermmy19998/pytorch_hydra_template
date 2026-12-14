@@ -48,17 +48,48 @@ def generate(rows, n, seed, strategy):
     }
     if strategy not in splitters:
         raise ValueError(f"Unknown strategy: {strategy}")
-    cls = splitters[strategy]
-    splitter = cls(n_splits=n, shuffle=True, random_state=seed)
-    for fold, (_, indices) in enumerate(
-        splitter.split(np.arange(len(rows)), labels, groups if "group" in strategy else None),
-        1,
-    ):
+    splitter = splitters[strategy](n_splits=n, shuffle=True, random_state=seed)
+    splits = splitter.split(np.arange(len(rows)), labels, groups if "group" in strategy else None)
+    for fold, (_, indices) in enumerate(splits, 1):
         for i in indices:
             values[i]["fold"] = fold
     check_groups(rows)
     if len({r["fold"] for r in values}) != n:
         raise ValueError("One or more generated folds are empty")
+
+
+def _source_rows(cfg):
+    if cfg.input:
+        return read_rows(cfg.input, cfg.columns, require_fold=cfg.strategy == "keep")
+    if cfg.images:
+        images = Path(cfg.images).expanduser()
+        from torchvision.datasets.folder import IMG_EXTENSIONS
+
+        extensions = (*IMG_EXTENSIONS, ".npy", ".nii", ".nii.gz")
+        files = sorted(
+            p for p in images.rglob("*") if p.is_file() and p.name.lower().endswith(extensions)
+        )
+        if not files:
+            raise ValueError("No supported images found")
+        classes = {p.relative_to(images).parts[0] for p in files if p.parent != images}
+        if classes and any(p.parent == images for p in files):
+            raise ValueError(
+                "Do not mix flat images and class directories; supply input=CSV instead"
+            )
+        labels = {name: i for i, name in enumerate(sorted(classes))}
+        print("Class mapping:", labels or "No labels; fill target before training")
+        return {
+            i: {
+                "sample_id": i,
+                "filepath": str(p.resolve()),
+                "target": labels.get(p.relative_to(images).parts[0], ""),
+            }
+            for i, p in enumerate(files)
+        }
+    from torchvision.datasets import MNIST
+
+    pool = MNIST(cfg.data_dir, train=True, download=True)
+    return {i: {"sample_id": i, "target": int(y)} for i, y in enumerate(pool.targets)}
 
 
 @hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="gen_fold")
@@ -74,40 +105,7 @@ def main(cfg: DictConfig):
         raise FileExistsError(f"{output} already exists; set overwrite=true explicitly")
     if cfg.strategy == "keep" and not cfg.input:
         raise ValueError("strategy=keep requires input=CSV")
-    if cfg.input:
-        rows = read_rows(cfg.input, cfg.columns, require_fold=cfg.strategy == "keep")
-    elif cfg.images:
-        images = Path(cfg.images).expanduser()
-        from torchvision.datasets.folder import IMG_EXTENSIONS
-
-        files = sorted(
-            p
-            for p in images.rglob("*")
-            if p.is_file()
-            and p.name.lower().endswith((*IMG_EXTENSIONS, ".npy", ".nii", ".nii.gz"))
-        )
-        if not files:
-            raise ValueError("No supported images found")
-        classes = {p.relative_to(images).parts[0] for p in files if p.parent != images}
-        if classes and any(p.parent == images for p in files):
-            raise ValueError(
-                "Do not mix flat images and class directories; supply input=CSV instead"
-            )
-        labels = {name: i for i, name in enumerate(sorted(classes))}
-        print("Class mapping:", labels or "No labels; fill target before training")
-        rows = {
-            i: {
-                "sample_id": i,
-                "filepath": str(p.resolve()),
-                "target": labels.get(p.relative_to(images).parts[0], ""),
-            }
-            for i, p in enumerate(files)
-        }
-    else:
-        from torchvision.datasets import MNIST
-
-        pool = MNIST(cfg.data_dir, train=True, download=True)
-        rows = {i: {"sample_id": i, "target": int(y)} for i, y in enumerate(pool.targets)}
+    rows = _source_rows(cfg)
     if cfg.strategy == "keep":
         check_groups(rows)
     else:

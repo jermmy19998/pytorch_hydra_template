@@ -24,7 +24,7 @@ from source.dataset.components.folds import selected_folds
 from source.dataset.components.manifest import freeze_manifest, training_rows
 from source.dataset.dataset import build_datasets
 from source.dataset.loader import build_loaders, oof_loader
-from source.engine.aggregation import validation_volumes, volume_metrics
+from source.engine.aggregation import validate_labels, validation_volumes, volume_metrics
 from source.engine.averaging import build_average, update_swa
 from source.engine.callbacks import (
     EarlyStopping,
@@ -41,6 +41,7 @@ from source.engine.checkpoint import (
     resume_signature,
 )
 from source.engine.distributed import distributed_cli, launch
+from source.engine.engine import validate_accumulation
 from source.engine.loss import build_loss
 from source.engine.optimizer import build_optimizer
 from source.engine.scheduler import build_scheduler, step_scheduler
@@ -76,19 +77,18 @@ def train(cfg: DictConfig):
     devices = parallel.fold_devices(cfg, folds) if cfg.parallel else []
     primary = current_rank() == 0
     root = Path(cfg.paths.output_dir)
-    frozen = root / "fold.csv"
+    frozen = str((root / "fold.csv").resolve())
     if primary:
         freeze_manifest(cfg, rows, folds, root)
     jobs = []
     for fold in folds:
         job = cfg.copy()
         job.fold = fold
-        job.data.fold_csv = str(frozen.resolve())
+        job.data.fold_csv = frozen
         job.data.columns = job.data.image_root = None
         if devices:
             job.trainer.accelerator = "gpu"
-        folder = root / f"fold_{fold}"
-        job.paths.output_dir = str(folder)
+        job.paths.output_dir = str(root / f"fold_{fold}")
         jobs.append(job)
     if dist.is_initialized():
         dist.barrier()
@@ -107,13 +107,7 @@ def train(cfg: DictConfig):
             files[job.fold] = Path(job.paths.output_dir) / "oof.csv"
     if primary:
         metrics = aggregate_folds(
-            results,
-            files,
-            root,
-            cfg.metric.monitor,
-            rows,
-            cfg.aggregation,
-            cfg.top_k,
+            results, files, root, cfg.metric.monitor, rows, cfg.aggregation, cfg.top_k
         )
     return metrics, objects if len(jobs) == 1 else {"cfg": cfg, "folds": results}
 
@@ -121,15 +115,13 @@ def train(cfg: DictConfig):
 def train_split(cfg: DictConfig, rows=None):
     """Train a fresh model on one CSV split."""
     primary = current_rank() == 0
-    with ExitStack() as stack:
-        options = cfg.trainer
-        stack.enter_context(
-            training_flags(
-                options.deterministic,
-                options.get("detect_anomaly", False),
-                options.get("benchmark", False),
-            )
-        )
+    options = cfg.trainer
+    flags = training_flags(
+        options.deterministic,
+        options.get("detect_anomaly", False),
+        options.get("benchmark", False),
+    )
+    with flags, ExitStack() as stack:
         device = build_device(options)
         model, callbacks, loggers = build_components(cfg, stack)
         data = build_datasets(cfg.data, cfg.fold, rows)
@@ -141,13 +133,13 @@ def train_split(cfg: DictConfig, rows=None):
         if progress:
             stack.enter_context(progress.display(cfg.fold, cfg.get("parallel", False)))
         profile = primary and options.get("profiler")
-        path = cfg.get("ckpt_path")
         metrics = {}
         epoch_metrics = {}
-        epoch = global_step = 0
         dtype = amp_dtype_for(device, options.get("precision", 32))
 
-        weak_labels = False
+        grouped = cfg.aggregation != "none"
+        weak_labels = validate_labels(cfg, data)
+        fast = options.get("fast_dev_run", False)
 
         def record(stage, scores):
             if weak_labels:
@@ -162,75 +154,14 @@ def train_split(cfg: DictConfig, rows=None):
             if progress:
                 progress.record(stage, scores)
 
-        def score(loader):
-            stage = "val"
-            count = batch_count(loader, batch_limit(options, stage))
-            started = perf_counter()
-            grouped = cfg.aggregation != "none"
-            scores = engine.valid_one_epoch(
-                evaluation_model,
-                batches(loader, count, progress, stage),
-                criterion,
-                device,
-                amp_dtype=dtype,
-                meter=meter,
-                task=cfg.task,
-                return_predictions=grouped,
-            )
-            if grouped:
-                scores, preds, _ = scores
-                rows = data.valid.records
-                scores.update(
-                    volume_metrics(
-                        validation_volumes(
-                            rows, preds, cfg.aggregation, cfg.top_k, distributed=True
-                        )
-                    )
-                )
-                if not str(rows[0].get("target", "")):
-                    scores.pop("acc", None)
-                if cfg.metric.monitor == "val/volume_auc" and "volume_auc" not in scores:
-                    raise ValueError(
-                        "Volume AUC requires both binary classes in the validation fold"
-                    )
-            if profile:
-                log.info("%s took %.3f s", stage, perf_counter() - started)
-            return scores
-
-        if cfg.metric.monitor.startswith("val/volume_") and cfg.aggregation == "none":
-            raise ValueError("Volume metrics require aggregation, e.g. aggregation=mean")
-        if cfg.aggregation != "none":
-            if (
-                cfg.task != "classification"
-                or not data.valid.records
-                or options.get("overfit_batches")
-            ):
-                raise ValueError(
-                    "Volume aggregation requires a complete classification CSV validation fold"
-                )
-            has_labels = {bool(str(r.get("target", ""))) for r in data.rows.values()}
-            if len(has_labels) > 1:
-                raise ValueError("Provide target for every slice or leave all slice labels blank")
-            weak_labels = not has_labels.pop()
-            if weak_labels and not cfg.metric.monitor.startswith("val/volume_"):
-                raise ValueError("Volume-only labels require a volume monitor")
-        elif (
-            cfg.task in ("classification", "regression")
-            and data.external
-            and not all(str(r.get("target", "")) for r in data.rows.values())
-        ):
-            raise ValueError(
-                "Missing target; use aggregation and volume_target for weak supervision"
-            )
         if primary:
             run = run_metadata(cfg)
-            if not options.get("fast_dev_run"):
+            if not fast:
                 run.update(save_snapshot(cfg, data, device, world_size()))
             if loggers:
                 log_hyperparameters(cfg, model, loggers, run)
             log.info("Run: %s", run["run_name"])
 
-        fast = options.get("fast_dev_run", False)
         early = None if fast else find_callback(callbacks, EarlyStopping)
         checkpoint = None if fast else find_callback(callbacks, ModelCheckpoint)
         network = wrap_ddp(model, device, options.get("sync_batchnorm", False))
@@ -243,8 +174,7 @@ def train_split(cfg: DictConfig, rows=None):
         )
         train_count = batch_count(train_loader, batch_limit(options, "train"))
         accumulation = options.accumulate_grad_batches
-        if type(accumulation) is not int or accumulation < 1:
-            raise ValueError("accumulate_grad_batches must be a positive integer")
+        validate_accumulation(accumulation)
         if options.check_val_every_n_epoch < 1 or train_count < 1:
             raise ValueError("Training and validation intervals must be positive")
         average = build_average(model, cfg)
@@ -272,11 +202,12 @@ def train_split(cfg: DictConfig, rows=None):
             "average": average,
             "signature": resume_signature(cfg, world_size()),
         }
-        start, global_step, best_score = 0, 0, None
-        if path:
+        if path := cfg.get("ckpt_path"):
             start, global_step, best_score = resume_checkpoint(
                 path, checkpoint=checkpoint, strict=cfg.strict_resume, **checkpoint_args
             )
+        else:
+            start, global_step, best_score = 0, 0, None
         if average is not None and average.n_averaged.item():
             evaluation_model = average.module
         summary = find_callback(callbacks, RichModelSummary)
@@ -298,6 +229,15 @@ def train_split(cfg: DictConfig, rows=None):
                 collect_rng(device) if not mid_epoch and not checkpoint.save_weights_only else None
             )
             if primary:
+                make_state = partial(
+                    checkpoint_state,
+                    epoch=epoch,
+                    global_step=global_step,
+                    best_score=best_score,
+                    run=run,
+                    rank_rng=rank_rng,
+                    **checkpoint_args,
+                )
                 checkpoint.save(
                     epoch=epoch,
                     step=global_step,
@@ -305,20 +245,41 @@ def train_split(cfg: DictConfig, rows=None):
                     default_root_dir=options.default_root_dir,
                     validated=validate_epoch,
                     mid_epoch=mid_epoch,
-                    make_state=partial(
-                        checkpoint_state,
-                        epoch=epoch,
-                        global_step=global_step,
-                        best_score=best_score,
-                        run=run,
-                        rank_rng=rank_rng,
-                        **checkpoint_args,
-                    ),
+                    make_state=make_state,
                 )
+
+        def score():
+            count = batch_count(val_loader, batch_limit(options, "val"))
+            started = perf_counter()
+            scores = engine.valid_one_epoch(
+                evaluation_model,
+                batches(val_loader, count, progress, "val"),
+                criterion,
+                device,
+                amp_dtype=dtype,
+                meter=meter,
+                task=cfg.task,
+                return_predictions=grouped,
+            )
+            if grouped:
+                scores, preds, _ = scores
+                volumes = validation_volumes(
+                    data.valid.records, preds, cfg.aggregation, cfg.top_k, distributed=True
+                )
+                scores.update(volume_metrics(volumes))
+                if weak_labels:
+                    scores.pop("acc", None)
+                if cfg.metric.monitor == "val/volume_auc" and "volume_auc" not in scores:
+                    raise ValueError(
+                        "Volume AUC requires both binary classes in the validation fold"
+                    )
+            if profile:
+                log.info("val took %.3f s", perf_counter() - started)
+            return scores
 
         def check_validation(*, mid_epoch):
             nonlocal best_score
-            scores = score(val_loader)
+            scores = score()
             value = scores[monitor]
             if best_score is None or sign * value > sign * best_score:
                 best_score = value

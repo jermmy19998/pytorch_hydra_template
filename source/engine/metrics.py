@@ -1,7 +1,16 @@
-"""Sample-weighted classification and regression metrics, including uneven DDP evaluation shards."""
+"""Task metrics with support for uneven DDP evaluation shards."""
 
 import torch
 from torch import distributed as dist
+
+
+def _reduced(values, sync_dist):
+    """Reduce a copy so repeated compute calls never double-count samples."""
+    if not sync_dist or not dist.is_initialized():
+        return values
+    result = values.clone()
+    dist.all_reduce(result)
+    return result
 
 
 class ClassificationMetrics:
@@ -17,9 +26,7 @@ class ClassificationMetrics:
         self.totals[2] += targets.numel()
 
     def compute(self, *, sync_dist=True):
-        totals = self.totals.clone()
-        if sync_dist and dist.is_initialized():
-            dist.all_reduce(totals)
+        totals = _reduced(self.totals, sync_dist)
         loss, correct, count = totals.tolist()
         if not count:
             raise ValueError("No samples in epoch")
@@ -42,9 +49,7 @@ class RegressionMetrics:
         self.totals[3] += count
 
     def compute(self, *, sync_dist=True):
-        totals = self.totals.clone()
-        if sync_dist and dist.is_initialized():
-            dist.all_reduce(totals)
+        totals = _reduced(self.totals, sync_dist)
         loss, absolute, squared, count = totals.tolist()
         if not count:
             raise ValueError("No samples in epoch")
@@ -79,10 +84,8 @@ class SegmentationMetrics:
         self.totals[1] += targets.numel()
 
     def compute(self, *, sync_dist=True):
-        totals, counts = self.totals.clone(), self.counts.clone()
-        if sync_dist and dist.is_initialized():
-            dist.all_reduce(totals)
-            dist.all_reduce(counts)
+        totals = _reduced(self.totals, sync_dist)
+        counts = _reduced(self.counts, sync_dist)
         pred, truth, tp = counts[:, 1:].double()
         size = pred + truth
         present = size > 0
@@ -114,10 +117,8 @@ class DetectionMetrics:
             )
 
     def compute(self, *, sync_dist=True):
-        totals = self.totals.clone()
         distributed = sync_dist and dist.is_initialized()
-        if distributed:
-            dist.all_reduce(totals)
+        totals = _reduced(self.totals, distributed)
         if totals[1]:
             return {"loss": float(totals[0] / totals[1])}
         pairs = self.pairs

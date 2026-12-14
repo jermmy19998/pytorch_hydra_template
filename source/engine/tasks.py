@@ -86,11 +86,11 @@ class Detection(Classification):
     def inputs(batch, device):
         return [x.to(device, non_blocking=True) for x in batch]
 
-    @staticmethod
-    def prepare(batch, device):
+    @classmethod
+    def prepare(cls, batch, device):
         images, targets = batch
         return (
-            [image.to(device, non_blocking=True) for image in images],
+            cls.inputs(images, device),
             [
                 {k: v.to(device, non_blocking=True) for k, v in target.items()}
                 for target in targets

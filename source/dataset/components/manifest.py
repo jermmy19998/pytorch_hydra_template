@@ -146,9 +146,17 @@ def freeze_manifest(cfg, rows, folds, root):
         "input_type": cfg.data.input_type,
         "image_size": list(size) if hasattr(size, "__iter__") else size,
     }
+    metadata = json.dumps(settings, indent=2) + "\n"
     write_rows(rows, root / "fold.csv", overwrite=True)
     for folder in folders:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "evaluation.json").write_text(
-            json.dumps(settings, indent=2) + "\n", encoding="utf-8"
-        )
+        (folder / "evaluation.json").write_text(metadata, encoding="utf-8")
+
+
+def write_table(path, rows, fields=None):
+    """Write a report CSV without changing the canonical fold-manifest encoding."""
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields if fields is not None else list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)

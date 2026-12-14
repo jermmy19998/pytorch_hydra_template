@@ -20,13 +20,10 @@ _session = ContextVar("torchrun_session", default=None)
 
 def device_for(accelerator, local_rank):
     if accelerator == "auto":
-        accelerator = (
-            "cuda"
-            if torch.cuda.is_available()
-            else "mps"
-            if torch.backends.mps.is_available()
-            else "cpu"
-        )
+        if torch.cuda.is_available():
+            accelerator = "cuda"
+        else:
+            accelerator = "mps" if torch.backends.mps.is_available() else "cpu"
     if accelerator in ("gpu", "cuda"):
         if local_rank >= torch.cuda.device_count():
             raise ValueError(f"No visible CUDA device for LOCAL_RANK={local_rank}")
@@ -109,40 +106,13 @@ def launch(cfg, execute):
         raise ValueError("Use python, not torchrun, for parallel=true")
     store, size, jobs = session
     # Omit logger settings and Hydra internals. Workers use rank zero's resolved paths.
-    keys = (
-        "optimizer",
-        "scheduler",
-        "loss",
-        "metric",
-        "model",
-        "data",
-        "trainer",
-        "callbacks",
-        "paths",
-        "fold",
-        "parallel",
-        "task",
-        "aggregation",
-        "top_k",
-        "ema",
-        "ema_decay",
-        "swa",
-        "swa_start",
-        "strict_resume",
-        "output_policy",
-        "oof",
-        "seed",
-        "ckpt_path",
-    )
-    payload = json.dumps(
-        {
-            key: OmegaConf.to_container(cfg[key], resolve=True)
-            if OmegaConf.is_config(cfg[key])
-            else cfg[key]
-            for key in keys
-            if key in cfg
-        }
-    )
+    from source.utils.config import resolved_fields
+
+    components = ("optimizer", "scheduler", "loss", "metric", "model", "data", "trainer")
+    split = ("callbacks", "paths", "fold", "parallel", "task", "aggregation", "top_k")
+    averaging = ("ema", "ema_decay", "swa", "swa_start")
+    execution = ("strict_resume", "output_policy", "oof", "seed", "ckpt_path")
+    payload = json.dumps(resolved_fields(cfg, components + split + averaging + execution))
     job = next(jobs)
     store.set(str(job), payload)
     return _run_job(cfg, store, 0, size, job, execute)

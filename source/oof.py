@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from statistics import fmean, pstdev
 
@@ -16,6 +17,7 @@ from source.dataset.components.manifest import (
     identifier,
     read_rows,
     sort_key,
+    write_table,
 )
 from source.engine.aggregation import validation_volumes, volume_metrics
 
@@ -54,27 +56,10 @@ def write_volumes(path, volumes):
     with Path(path).open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         n = len(next(iter(volumes.values()))["probs"])
-        writer.writerow(
-            [
-                "volume_id",
-                "fold",
-                "target",
-                "prediction",
-                "num_slices",
-                *[f"prob_{i}" for i in range(n)],
-            ]
-        )
+        fields = ("fold", "target", "prediction", "num_slices")
+        writer.writerow(["volume_id", *fields, *(f"prob_{i}" for i in range(n))])
         for key, row in volumes.items():
-            writer.writerow(
-                [
-                    key,
-                    row["fold"],
-                    row["target"],
-                    row["prediction"],
-                    row["num_slices"],
-                    *row["probs"],
-                ]
-            )
+            writer.writerow([key, *(row[field] for field in fields), *row["probs"]])
 
 
 def save_oof(
@@ -92,31 +77,9 @@ def save_oof(
     top_k=5,
 ):
     """Use the validation loop on the entire held-out fold in original subset order."""
-    records = loader.dataset.records
-    if task == "segmentation":
-        rows = []
-
-        def save_masks(logits):
-            for mask in logits.argmax(1).cpu():
-                i = len(rows)
-                rows.append(mask_row(Path(path), records[i], mask, i, fold, logits.shape[1]))
-
-        scores = engine.valid_one_epoch(
-            model,
-            loader,
-            criterion,
-            device,
-            meter=meter,
-            amp_dtype=amp_dtype,
-            task=task,
-            sync_dist=False,
-            on_outputs=save_masks,
-        )
-        if len(rows) != len(records):
-            raise ValueError("Incomplete segmentation OOF")
-        write_table(Path(path), rows)
-        return scores
-    scores, predictions, targets = engine.valid_one_epoch(
+    path = Path(path)
+    validate = partial(
+        engine.valid_one_epoch,
         model,
         loader,
         criterion,
@@ -124,9 +87,23 @@ def save_oof(
         meter=meter,
         amp_dtype=amp_dtype,
         task=task,
-        return_predictions=True,
         sync_dist=False,
     )
+    records = loader.dataset.records
+    if task == "segmentation":
+        rows = []
+
+        def save_masks(logits):
+            for mask in logits.argmax(1).cpu():
+                i = len(rows)
+                rows.append(mask_row(path, records[i], mask, i, fold, logits.shape[1]))
+
+        scores = validate(on_outputs=save_masks)
+        if len(rows) != len(records):
+            raise ValueError("Incomplete segmentation OOF")
+        write_table(path, rows)
+        return scores
+    scores, predictions, targets = validate(return_predictions=True)
     if task == "detection":
         write_spatial(path, records, predictions, task, fold=fold)
         return scores
@@ -134,7 +111,7 @@ def save_oof(
     if aggregation != "none":
         volumes = validation_volumes(records, predictions, aggregation, top_k)
         scores.update(volume_metrics(volumes))
-        write_volumes(Path(path).with_name("oof_volume.csv"), volumes)
+        write_volumes(path.with_name("oof_volume.csv"), volumes)
         if all(not str(r.get("target", "")) for r in records):
             scores.pop("acc", None)
             targets = [""] * len(ids)
@@ -220,10 +197,7 @@ def merge_oof(
             result.update(correct=round(values["acc"] * count), accuracy=values["acc"])
         scores.append(result)
     root = Path(output_dir)
-    with (root / "oof.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows[i] for i in sorted(rows, key=sort_key))
+    write_table(root / "oof.csv", (rows[i] for i in sorted(rows, key=sort_key)), columns)
     return summarize_folds(scores, len(manifest), root, monitor)
 
 
@@ -252,12 +226,8 @@ def summarize_folds(scores, pool_size, root, monitor):
             power = 2 if key == "rmse" else 1
             pooled = sum(s[f"oof/{key}"] ** power * s["samples"] for s in scores)
             summary[f"oof_{key}"] = (pooled / summary["samples"]) ** (1 / power)
-    with (root / "cv_results.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(
-            file, fieldnames=list(dict.fromkeys(k for row in scores for k in row))
-        )
-        writer.writeheader()
-        writer.writerows(scores)
+    fields = list(dict.fromkeys(k for row in scores for k in row))
+    write_table(root / "cv_results.csv", scores, fields)
     (root / "cv_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -314,13 +284,10 @@ def aggregate_folds(results, files, root, monitor, manifest, aggregation="none",
         )
         aggregated["cv/mean"] = torch.tensor(summary["mean_score"])
         aggregated["cv/std"] = torch.tensor(summary["std_score"])
-        for key in ("mae", "rmse"):
+        for key in ("mae", "rmse", "accuracy", "loss"):
             if f"oof_{key}" in summary:
-                aggregated[f"oof/{key}"] = torch.tensor(summary[f"oof_{key}"])
-        if "oof_accuracy" in summary:
-            aggregated["oof/acc"] = torch.tensor(summary["oof_accuracy"])
-        if "oof_loss" in summary:
-            aggregated["oof/loss"] = torch.tensor(summary["oof_loss"])
+                metric = "acc" if key == "accuracy" else key
+                aggregated[f"oof/{metric}"] = torch.tensor(summary[f"oof_{key}"])
     return aggregated
 
 
@@ -360,11 +327,3 @@ def write_spatial(path, records, predictions, task, *, fold=None):
             row["pred_" + key] = json.dumps(prediction[key].tolist(), allow_nan=False)
         rows.append(row)
     write_table(path, rows)
-
-
-def write_table(path, rows):
-    path.parent.mkdir(exist_ok=True, parents=True)
-    with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)

@@ -1,6 +1,5 @@
 """Review classification datasets and out-of-fold predictions independently of training."""
 
-import csv
 import json
 import os
 import sys
@@ -18,7 +17,7 @@ else:
 from source.analysis.records import image_records, mark_duplicates, mnist_records, read_oof
 from source.analysis.volumes import load_table, render, review_index, volume_review
 from source.config import CONFIG_DIR
-from source.dataset.components.manifest import fold_id, sort_key
+from source.dataset.components.manifest import fold_id, sort_key, write_table
 from source.engine.aggregation import volume_metrics
 
 
@@ -190,15 +189,16 @@ def analyze(cfg):
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     fields = ["sample_id", *sorted({key for row in records.values() for key in row})]
     fields += [f"{name}_{key}" for name in runs for key in ("label", "confidence")]
-    with (out / "samples.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
+
+    def sample_rows():
         for i in selected:
             row = {"sample_id": i, **records[i]}
             for name, predictions in runs.items():
                 row[f"{name}_label"] = predictions[i]["prediction"]
                 row[f"{name}_confidence"] = predictions[i]["confidence"]
-            writer.writerow(row)
+            yield row
+
+    write_table(out / "samples.csv", sample_rows(), fields)
     print(f"Selected {len(selected)}/{len(records)} samples. Reports: {out}")
     if cfg.launch and selected:
         from source.analysis.fiftyone_utils import launch_viewer

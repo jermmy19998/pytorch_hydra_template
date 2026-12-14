@@ -7,6 +7,10 @@ from source.dataset.components.spatial import detection_collate
 from source.utils.seed import seed_worker
 
 
+def _collate(data):
+    return detection_collate if data.task == "detection" else None
+
+
 def _loader(dataset, data, batch_size, rank, world_size, *, train=False):
     seed = data.seed
     sampler = None
@@ -38,7 +42,7 @@ def _loader(dataset, data, batch_size, rank, world_size, *, train=False):
         worker_init_fn=seed_worker if seed is not None else None,
         num_workers=data.num_workers,
         pin_memory=data.pin_memory,
-        collate_fn=detection_collate if data.task == "detection" else None,
+        collate_fn=_collate(data),
     )
 
     if seed is not None:
@@ -55,7 +59,7 @@ def build_loaders(data, split, *, rank=0, world_size=1, overfit=False):
         fixed = DataLoader(
             split.train,
             batch_size=batch_size,
-            collate_fn=detection_collate if data.task == "detection" else None,
+            collate_fn=_collate(data),
             sampler=range(rank, len(split.train), world_size),
         )
         return fixed, fixed
@@ -71,5 +75,5 @@ def oof_loader(data, split, batch_size):
         batch_size=batch_size,
         num_workers=data.num_workers,
         pin_memory=data.pin_memory,
-        collate_fn=detection_collate if data.task == "detection" else None,
+        collate_fn=_collate(data),
     )

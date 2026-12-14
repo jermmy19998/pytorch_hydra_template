@@ -63,28 +63,18 @@ def log_hyperparameters(cfg, model, loggers, run=None):
     for key in ("model", "optimizer", "scheduler", "loss", "metric"):
         hparams[key] = cfg.get(key)
 
-    # save number of model parameters
-    hparams["model/params/total"] = sum(p.numel() for p in model.parameters())
-    hparams["model/params/trainable"] = sum(
-        p.numel() for p in model.parameters() if p.requires_grad
-    )
-    hparams["model/params/non_trainable"] = sum(
-        p.numel() for p in model.parameters() if not p.requires_grad
-    )
-
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    hparams["model/params/total"] = total
+    hparams["model/params/trainable"] = trainable
+    hparams["model/params/non_trainable"] = total - trainable
     hparams["data"] = cfg["data"]
     hparams["aggregation"] = cfg.get("aggregation", "none")
     hparams["top_k"] = cfg.get("top_k")
     hparams["trainer"] = cfg["trainer"]
+    for key in ("callbacks", "extras", "task_name", "tags", "ckpt_path"):
+        hparams[key] = cfg.get(key)
 
-    hparams["callbacks"] = cfg.get("callbacks")
-    hparams["extras"] = cfg.get("extras")
-
-    hparams["task_name"] = cfg.get("task_name")
-    hparams["tags"] = cfg.get("tags")
-    hparams["ckpt_path"] = cfg.get("ckpt_path")
-
-    # send hparams to all loggers
     for logger in loggers:
         logger.log_hyperparams(hparams)
 

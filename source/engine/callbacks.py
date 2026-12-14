@@ -129,21 +129,12 @@ class ModelCheckpoint:
             raise FloatingPointError(f"Non-finite checkpoint score: {self.monitor}")
         best = folder / "best.ckpt"
         improved = False
-        target = None
-        removed = None
+        target = removed = None
         periodic = not mid_epoch and self.every_n_epochs and (epoch + 1) % self.every_n_epochs == 0
         archive = folder / f"epoch_{epoch:03d}.ckpt" if periodic else None
         last = folder / "last.ckpt" if self.save_last and not mid_epoch else None
         if self.save_top_k and (validated if self.monitor else not mid_epoch):
-            template = self.filename or "best"
-            if template == "best" and self.save_top_k != 1:
-                template = "ranked_{epoch:03d}_{step}"
-            if self.auto_insert_metric_name:
-                for key in ("epoch", "step", *values):
-                    template = template.replace("{" + key + ":", key + "={" + key + ":").replace(
-                        "{" + key + "}", key + "={" + key + "}"
-                    )
-            path = folder / (template.format(epoch=epoch, step=step, **values) + ".ckpt")
+            path = self._ranked_path(folder, epoch, step, values)
             if (
                 self.save_top_k < 0
                 or len(self.scores) < self.save_top_k
@@ -156,92 +147,107 @@ class ModelCheckpoint:
                 improved = not self.scores or score > max(self.scores.values())
                 if improved:
                     self.improvements += 1
+                    self.best_model_path = str(best)
                 target = str(path)
                 self.scores[target] = score
                 if 0 < self.save_top_k < len(self.scores):
                     removed = min(self.scores, key=self.scores.get)
                     del self.scores[removed]
-                if improved:
-                    self.best_model_path = str(best)
-        if target or last or archive:
-            if self.best_model_path and Path(self.best_model_path) != best:
-                previous = Path(self.best_model_path)
-                _link_checkpoint(previous, best)
-                if previous.with_suffix(".json").is_file():
-                    _link_checkpoint(previous.with_suffix(".json"), best.with_suffix(".json"))
-                if self.best_model_path in self.scores:
-                    self.scores[str(best)] = self.scores.pop(self.best_model_path)
-                self.best_model_path = str(best)
-            state = make_state(self.save_weights_only or mid_epoch)
-            if mid_epoch:
-                state["mid_epoch"] = True
-            if archive:
-                self.archives.append(str(archive))
-            expired = None
-            if self.keep_last_n and len(self.archives) > self.keep_last_n:
-                expired = self.archives.pop(0)
-            if not self.save_weights_only and not mid_epoch:
-                state["archives"] = self.archives
-                state["checkpoint"] = (self.scores, self.best_model_path)
-            saved = None
-            for dest in (target, archive, last):
-                if dest:
-                    dest = Path(dest)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if saved is None:
-                        tmp = dest.with_suffix(".ckpt.tmp")
-                        torch.save(state, tmp)
-                        tmp.replace(dest)
-                        saved = dest
-                    else:
-                        _link_checkpoint(saved, dest)
-                    self.owned.add(str(dest))
-                    if self.verbose:
-                        log.info("Saved %s", dest)
-            if improved:
-                if Path(target) != best:
-                    _link_checkpoint(target, best)
-                run = state.get("run") or {}
-                current = {
-                    key: value if math.isfinite(value) else None for key, value in values.items()
-                }
-                _write_json(
-                    best.with_suffix(".json"),
-                    {
-                        "checkpoint": best.name,
-                        "run_name": run.get("run_name"),
-                        "fold": run.get("fold"),
-                        "epoch": epoch,
-                        "epoch_number": epoch + 1,
-                        "global_step": step,
-                        "mid_epoch": mid_epoch,
-                        "monitor": self.monitor,
-                        "mode": self.mode,
-                        "score": current.get(self.monitor),
-                        "loss": current.get("val/loss", current.get("loss")),
-                        "metrics": current,
-                    },
+        if not (target or last or archive):
+            return
+        previous = Path(self.best_model_path) if self.best_model_path else None
+        if previous and previous != best:
+            _link_checkpoint(previous, best)
+            if previous.with_suffix(".json").is_file():
+                _link_checkpoint(previous.with_suffix(".json"), best.with_suffix(".json"))
+            if self.best_model_path in self.scores:
+                self.scores[str(best)] = self.scores.pop(self.best_model_path)
+            self.best_model_path = str(best)
+        state = make_state(self.save_weights_only or mid_epoch)
+        if mid_epoch:
+            state["mid_epoch"] = True
+        if archive:
+            self.archives.append(str(archive))
+        expired = None
+        if self.keep_last_n and len(self.archives) > self.keep_last_n:
+            expired = self.archives.pop(0)
+        if not self.save_weights_only and not mid_epoch:
+            state["archives"] = self.archives
+            state["checkpoint"] = (self.scores, self.best_model_path)
+        self._save_files(state, target, archive, last)
+        if improved:
+            if Path(target) != best:
+                _link_checkpoint(target, best)
+            run = state.get("run") or {}
+            current = {
+                key: value if math.isfinite(value) else None for key, value in values.items()
+            }
+            _write_json(
+                best.with_suffix(".json"),
+                {
+                    "checkpoint": best.name,
+                    "run_name": run.get("run_name"),
+                    "fold": run.get("fold"),
+                    "epoch": epoch,
+                    "epoch_number": epoch + 1,
+                    "global_step": step,
+                    "mid_epoch": mid_epoch,
+                    "monitor": self.monitor,
+                    "mode": self.mode,
+                    "score": current.get(self.monitor),
+                    "loss": current.get("val/loss", current.get("loss")),
+                    "metrics": current,
+                },
+            )
+        if (
+            expired
+            and expired in self.owned
+            and Path(expired).parent == folder
+            and Path(expired).name.startswith("epoch_")
+            and Path(expired).suffix == ".ckpt"
+        ):
+            Path(expired).unlink(missing_ok=True)
+        if state.get("run"):
+            self._write_report(state["run"], folder, improved)
+        # Never remove checkpoints from another run when resuming.
+        if (
+            removed in self.owned
+            and Path(removed).resolve().parent == folder
+            and Path(removed).suffix == ".ckpt"
+        ):
+            Path(removed).unlink(missing_ok=True)
+
+    def _save_files(self, state, *destinations):
+        """Serialize once and link the other names to the same checkpoint."""
+        saved = None
+        for dest in filter(None, destinations):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if saved is None:
+                tmp = dest.with_suffix(".ckpt.tmp")
+                torch.save(state, tmp)
+                tmp.replace(dest)
+                saved = dest
+            else:
+                _link_checkpoint(saved, dest)
+            self.owned.add(str(dest))
+            if self.verbose:
+                log.info("Saved %s", dest)
+
+    def _ranked_path(self, folder, epoch, step, values):
+        template = self.filename or "best"
+        if template == "best" and self.save_top_k != 1:
+            template = "ranked_{epoch:03d}_{step}"
+        if self.auto_insert_metric_name:
+            for key in ("epoch", "step", *values):
+                template = template.replace("{" + key + ":", key + "={" + key + ":").replace(
+                    "{" + key + "}", key + "={" + key + "}"
                 )
-            if (
-                expired
-                and expired in self.owned
-                and Path(expired).parent == folder
-                and Path(expired).name.startswith("epoch_")
-                and Path(expired).suffix == ".ckpt"
-            ):
-                Path(expired).unlink(missing_ok=True)
-            if state.get("run"):
-                self._write_report(state["run"], folder, improved)
-            # Never remove checkpoints from another run when resuming.
-            if (
-                removed in self.owned
-                and Path(removed).resolve().parent == folder
-                and Path(removed).suffix == ".ckpt"
-            ):
-                Path(removed).unlink(missing_ok=True)
+        return folder / (template.format(epoch=epoch, step=step, **values) + ".ckpt")
 
     def _write_report(self, run, folder, improved):
         best = self.best_model_path
+        last = folder / "last.ckpt"
         summary = {
             **run,
             "monitor": self.monitor,
@@ -250,9 +256,7 @@ class ModelCheckpoint:
             if best and self.monitor
             else None,
             "best_model_path": best or None,
-            "last_model_path": str(folder / "last.ckpt")
-            if self.save_last and (folder / "last.ckpt").exists()
-            else None,
+            "last_model_path": str(last) if self.save_last and last.exists() else None,
         }
         report = Path(summary["output_dir"]) / "run.json"
         report.parent.mkdir(parents=True, exist_ok=True)

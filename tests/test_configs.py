@@ -6,10 +6,7 @@ from source.dataset.dataset import build_datasets
 
 
 def test_train_config(cfg_train: DictConfig) -> None:
-    """Tests the training configuration provided by the `cfg_train` pytest fixture.
-
-    :param cfg_train: A DictConfig containing a valid training configuration.
-    """
+    """Tests the training configuration provided by the `cfg_train` pytest fixture."""
     assert cfg_train
     assert cfg_train.data
     assert cfg_train.model

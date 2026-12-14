@@ -8,6 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 import torch
 from omegaconf import OmegaConf
 
+from source.utils.config import resolved_job
 from source.utils.console import job_log_handler
 
 assigned_gpu = None
@@ -57,11 +58,8 @@ def parallel_folds(jobs, devices):
     slots = context.SimpleQueue()
     for device in devices:
         slots.put(device)
-    configs = []
-    for job in jobs:
-        # Resolve Hydra paths in the parent, after assigning each fold its own directory.
-        job = OmegaConf.masked_copy(job, [key for key in job if key != "hydra"])
-        configs.append(OmegaConf.to_container(job, resolve=True))
+    # Resolve paths in the parent after assigning each fold its output directory.
+    configs = [resolved_job(job) for job in jobs]
     handler = job_log_handler()
     log_path = handler.baseFilename if handler else None
     with ProcessPoolExecutor(

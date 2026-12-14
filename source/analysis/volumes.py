@@ -20,23 +20,22 @@ from source.engine.aggregation import aggregate
 
 
 def load_table(cfg):
-    root = Path(cfg.cv_dir or (cfg.runs[0] if cfg.runs else "."))
+    run = cfg.cv_dir or (cfg.runs[0] if cfg.runs else None)
+    root = Path(run or ".")
     saved = root / "fold.csv"
     settings = root / "evaluation.json"
     options = (
-        json.loads(settings.read_text(encoding="utf-8"))
-        if settings.is_file() and (cfg.cv_dir or cfg.runs)
-        else {}
+        json.loads(settings.read_text(encoding="utf-8")) if run and settings.is_file() else {}
     )
-    explicit = cfg.manifest or (resolve_csv(cfg.data) if cfg.data.fold_csv != "auto" else None)
+    explicit = cfg.manifest
+    if not explicit and (not run or cfg.data.fold_csv != "auto"):
+        explicit = resolve_csv(cfg.data)
     if explicit:
         rows = read_rows(
             explicit, cfg.data.columns, require_fold=not cfg.manifest, root=cfg.data.image_root
         )
-    elif (cfg.cv_dir or cfg.runs) and saved.is_file():
+    elif run and saved.is_file():
         rows = read_rows(saved)
-    elif not (cfg.cv_dir or cfg.runs) and resolve_csv(cfg.data):
-        rows = read_rows(resolve_csv(cfg.data), cfg.data.columns, root=cfg.data.image_root)
     elif options.get("fold_sha256"):
         raise ValueError("Missing saved fold.csv")
     else:
