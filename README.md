@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.10.0</h1>
+<h1 align="center">PyTorch Hydra Template For AI</h1>
 
 <div align="center">
 
@@ -26,6 +26,17 @@
 </div>
 
 An **image classification** template built with native PyTorch and Hydra. The training and validation loops live in [engine.py](source/engine/engine.py). No Lightning required.
+
+## Adapt a dataset with AI
+
+1. **Fill in [TASK.md](TASK.md)**. Replace the placeholders with data paths, label meanings, existing folds, the primary metric and a runtime budget. Include the actual CSV header and 2–3 anonymized rows.
+2. **Open the repository root in your coding assistant** and send the message below. If it cannot read local files, attach your completed `TASK.md` and the [English prompt](docs/PROMPT.md#english).
+
+   > Read `TASK.md` first, then follow the English instructions in `docs/PROMPT.md` to inspect the data and adapt the project. List the files you need to change and why, then implement. Ask before editing protected files. Validate within the stated budget and report reproducible Linux commands, actual results and any checks you could not run.
+
+3. **Review the results**. Check the column mapping, validation fold and primary metric. Confirm the OOF sample IDs match the validation set before starting a full run.
+
+For the next dataset, usually only `TASK.md` needs updating. Reuse `docs/PROMPT.md` for file permissions and validation requirements.
 
 ## Quick start
 
@@ -474,9 +485,9 @@ python source/export_onnx.py --help
 ```bibtex
 @software{zan2026pytorchhydra,
   author  = {Zan, Zhuheng},
-  title   = {{PyTorch Hydra Template}},
+  title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.10.0},
+  version = {0.10.1},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

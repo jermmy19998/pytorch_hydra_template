@@ -1,4 +1,4 @@
-<h1 align="center">PyTorch Hydra Template · v0.10.0</h1>
+<h1 align="center">PyTorch Hydra Template For AI</h1>
 
 <div align="center">
 
@@ -26,6 +26,17 @@
 </div>
 
 基于原生 PyTorch 和 Hydra 的**图像分类模板**。训练和验证循环在 [engine.py](source/engine/engine.py)，不依赖 Lightning。
+
+## 用 AI 接入新数据集
+
+1. **填写 [TASK.md](TASK.md)**。替换占位符，写清数据路径、标签含义、已有折划分、主指标和运行预算。粘贴真实 CSV 表头及 2–3 行脱敏样例。
+2. **在编程助手中打开仓库根目录**，发送下面这段话。助手无法读取本地文件时，请一并附上填写好的 `TASK.md` 和 [中文提示词](docs/PROMPT.md#chinese)。
+
+   > 请先读 `TASK.md`，再按 `docs/PROMPT.md` 的中文版检查数据并适配项目。先列出要改的文件和原因，再实施。需要改受保护文件时先征得我同意。按任务预算验证，给出可复现的 Linux 命令、实际结果和未验证项。
+
+3. **检查结果**。核对列名映射、验证折和主指标，确认 OOF 样本 ID 与验证集一致，再启动完整训练。
+
+换数据集时，通常只需重填 `TASK.md`。`docs/PROMPT.md` 定义修改权限和验证要求，不必每次重写。
 
 ## 快速开始
 
@@ -474,9 +485,9 @@ python source/export_onnx.py --help
 ```bibtex
 @software{zan2026pytorchhydra,
   author  = {Zan, Zhuheng},
-  title   = {{PyTorch Hydra Template}},
+  title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.10.0},
+  version = {0.10.1},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```
