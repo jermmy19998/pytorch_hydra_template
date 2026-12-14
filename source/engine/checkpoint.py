@@ -32,7 +32,7 @@ def resume_signature(cfg, world_size):
     """Compare update semantics before restoring optimizer or random streams."""
     from omegaconf import OmegaConf
 
-    from source.utils.config import resolved_fields
+    from source.config import resolved_fields
 
     keys = (
         "task",

@@ -4,7 +4,6 @@ import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import hydra
 import rootutils
 import torch
 from omegaconf import OmegaConf
@@ -12,6 +11,8 @@ from omegaconf import OmegaConf
 ROOT = Path(__file__).resolve().parents[1]
 if (ROOT / ".project-root").is_file():
     rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
+
+from hydra.utils import call as initialize
 
 from source.engine.checkpoint import load_weights
 
@@ -90,7 +91,7 @@ def main():
         if args.config
         else OmegaConf.create(PRESETS["groups"]["model"]["mnist"])
     )
-    model = hydra.utils.instantiate(cfg.get("model", cfg))
+    model = initialize(cfg.get("model", cfg))
     export_model(model, args.checkpoint, args.output, args.shape)
     print(f"Exported {args.output.resolve()}")
 

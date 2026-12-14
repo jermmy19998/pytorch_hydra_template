@@ -114,7 +114,7 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
 
 def test_checkpoint_only(tmp_path, cfg_train):
     """Loading the selected weights reproduces validation without training."""
-    from source.dataset.loader import oof_loader
+    from source.dataset.dataloader import oof_loader
     from source.engine import valid_one_epoch
     from source.engine.checkpoint import load_weights
 

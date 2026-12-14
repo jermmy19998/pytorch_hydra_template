@@ -12,7 +12,7 @@ import torch
 import yaml
 from omegaconf import OmegaConf
 
-from source.utils.config import resolved_job
+from source.config import resolved_job
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -87,7 +87,7 @@ def save_snapshot(cfg, data, device, world_size):
         "data_sha256": data.fingerprint() if hasattr(data, "fingerprint") else None,
     }
     if getattr(data, "rows", None):
-        from source.dataset.components.manifest import csv_bytes, write_rows
+        from source.folds import csv_bytes, write_rows
 
         files["fold.csv"] = csv_bytes(data.rows)
         manifest["fold_sha256"] = hashlib.sha256(files["fold.csv"]).hexdigest()

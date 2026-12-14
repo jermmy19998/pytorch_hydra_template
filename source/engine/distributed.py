@@ -11,8 +11,9 @@ from itertools import count
 import torch
 from omegaconf import OmegaConf
 from torch import distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 
-from source.dataset.components.folds import fold_overrides
+from source.folds import fold_overrides
 
 _TIMEOUT = timedelta(minutes=10)
 _session = ContextVar("torchrun_session", default=None)
@@ -32,8 +33,37 @@ def device_for(accelerator, local_rank):
     return torch.device(accelerator)
 
 
+def world_size():
+    return dist.get_world_size() if dist.is_initialized() else 1
+
+
+def build_device(options):
+    if options.get("strategy") == "ddp" and "LOCAL_RANK" not in os.environ:
+        raise ValueError(
+            "DDP requires torchrun --standalone --nproc-per-node=2 source/train.py trainer=ddp"
+        )
+    if options.get("strategy", "auto") not in ("auto", "ddp"):
+        raise ValueError(f"Unsupported strategy: {options.strategy}")
+    if options.get("profiler") not in (None, "simple"):
+        raise ValueError("Supported profiler: simple")
+    if options.devices not in ("auto", int(os.environ.get("LOCAL_WORLD_SIZE", world_size()))):
+        raise ValueError("trainer.devices must match torchrun --nproc-per-node or be auto")
+    rank = dist.get_node_local_rank(fallback_rank=0) if dist.is_initialized() else 0
+    return device_for(options.accelerator, rank)
+
+
+def wrap_ddp(model, device, sync_batchnorm=False):
+    if world_size() == 1:
+        return model
+    if sync_batchnorm and device.type == "cuda":
+        model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+    return DistributedDataParallel(
+        model, device_ids=[device.index] if device.type == "cuda" else None
+    )
+
+
 def _run_job(cfg, store, rank, size, job, execute):
-    device = device_for(cfg.trainer.accelerator, int(os.environ["LOCAL_RANK"]))
+    device = device_for(cfg.trainer.accelerator, dist.get_node_local_rank())
     if device.type not in ("cpu", "cuda"):
         raise ValueError("Distributed training requires CPU or CUDA")
     backend = "nccl" if device.type == "cuda" and dist.is_nccl_available() else "gloo"
@@ -106,7 +136,7 @@ def launch(cfg, execute):
         raise ValueError("Use python, not torchrun, for parallel=true")
     store, size, jobs = session
     # Omit logger settings and Hydra internals. Workers use rank zero's resolved paths.
-    from source.utils.config import resolved_fields
+    from source.config import resolved_fields
 
     components = ("optimizer", "scheduler", "loss", "metric", "model", "data", "trainer")
     split = ("callbacks", "paths", "fold", "parallel", "task", "aggregation", "top_k")

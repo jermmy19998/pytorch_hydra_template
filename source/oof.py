@@ -12,14 +12,14 @@ from statistics import fmean, pstdev
 import torch
 
 from source import engine
-from source.dataset.components.manifest import (
+from source.engine.aggregation import validation_volumes, volume_metrics
+from source.folds import (
     fold_id,
     identifier,
     read_rows,
     sort_key,
     write_table,
 )
-from source.engine.aggregation import validation_volumes, volume_metrics
 
 log = logging.getLogger(__name__)
 

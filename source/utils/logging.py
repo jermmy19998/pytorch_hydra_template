@@ -60,21 +60,15 @@ def run_metadata(cfg):
 def log_hyperparameters(cfg, model, loggers, run=None):
     hparams = dict(run or run_metadata(cfg))
     cfg = OmegaConf.to_container(cfg)
-    for key in ("model", "optimizer", "scheduler", "loss", "metric"):
-        hparams[key] = cfg.get(key)
-
+    fields = ("model", "optimizer", "scheduler", "loss", "metric", "data", "trainer", "top_k")
+    fields += ("callbacks", "extras", "task_name", "tags", "ckpt_path")
+    hparams.update({key: cfg.get(key) for key in fields})
+    hparams["aggregation"] = cfg.get("aggregation", "none")
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     hparams["model/params/total"] = total
     hparams["model/params/trainable"] = trainable
     hparams["model/params/non_trainable"] = total - trainable
-    hparams["data"] = cfg["data"]
-    hparams["aggregation"] = cfg.get("aggregation", "none")
-    hparams["top_k"] = cfg.get("top_k")
-    hparams["trainer"] = cfg["trainer"]
-    for key in ("callbacks", "extras", "task_name", "tags", "ckpt_path"):
-        hparams[key] = cfg.get(key)
-
     for logger in loggers:
         logger.log_hyperparams(hparams)
 
@@ -85,3 +79,21 @@ def record_metrics(stage, scores, *, epoch, step, loggers):
     for logger in loggers:
         logger.log_metrics({"epoch": epoch, **values}, step)
     return {key: torch.tensor(value) for key, value in values.items()}
+
+
+def task_wrapper(task_func):
+    """Report failures without swallowing the original traceback."""
+
+    task_log = RankedLogger(task_func.__module__, rank_zero_only=True)
+
+    @wraps(task_func)
+    def wrap(cfg):
+        try:
+            return task_func(cfg=cfg)
+        except Exception:
+            task_log.exception("Task failed")
+            raise
+        finally:
+            task_log.info("Output dir: %s", cfg.paths.output_dir)
+
+    return wrap

@@ -6,7 +6,14 @@ import io
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from omegaconf import ListConfig
+
+if TYPE_CHECKING:
+    from torch.utils.data import Dataset
 
 
 def identifier(raw):
@@ -160,3 +167,95 @@ def write_table(path, rows, fields=None):
         writer = csv.DictWriter(stream, fieldnames=fields if fields is not None else list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def fold_overrides(args):
+    """Expand fold shorthand before Hydra interprets commas as a sweep."""
+    selectors = [a for a in args if a.startswith(("fold=", "data.folds="))]
+    if not selectors:
+        return args
+    if len(selectors) != 1 or selectors[0].startswith("data."):
+        raise ValueError("Use fold=... once, not data.folds")
+    arg = selectors[0]
+    value = arg.split("=", 1)[1]
+    if value != "all":
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(,[A-Za-z0-9_][A-Za-z0-9_.-]*)*", value):
+            raise ValueError("Use fold=2, fold=0,3 or fold=all")
+        value = (
+            "["
+            + ",".join(
+                str(v) if type(v) is int else f'"{v}"' for v in map(fold_id, value.split(","))
+            )
+            + "]"
+        )
+    return [f"fold={value}" if item == arg else item for item in args]
+
+
+def selected_folds(cfg, rows=None):
+    if rows is None:
+        rows = training_rows(cfg.data)
+    available = sorted({r["fold"] for r in rows.values()}, key=sort_key)
+    folds = cfg.fold
+    if folds == "all":
+        folds = available
+    elif type(folds) in (int, str):
+        folds = [folds]
+    if (
+        not isinstance(folds, (list, ListConfig))
+        or not folds
+        or any(type(f) not in (int, str) or f not in available for f in folds)
+    ):
+        raise ValueError(f"Choose fold IDs from {available}")
+    if len(set(folds)) != len(folds):
+        raise ValueError("Duplicate fold IDs")
+    if len(folds) > 1 and cfg.get("ckpt_path"):
+        raise ValueError("Resume only one fold at a time with ckpt_path")
+    return list(folds)
+
+
+@dataclass
+class Split:
+    """Two views of the same pool and the metadata needed for strict resume."""
+
+    train: "Dataset"
+    valid: "Dataset"
+    rows: dict
+    fold: int | str
+    input_type: str
+    image_size: int | list | None
+    external: bool
+
+    def state_dict(self):
+        return {
+            "fold": self.fold,
+            "fold_sha256": digest(self.rows),
+            "input_type": self.input_type,
+            "image_size": self.image_size,
+        }
+
+    def fingerprint(self, *, legacy=False):
+        import torch
+
+        checksum = hashlib.sha256(bytes.fromhex(digest(self.rows)))
+        if self.external:
+            paths = {r["filepath"] for r in self.rows.values()}
+            if self.train.task == "segmentation":
+                paths.update(row["mask_path"] for row in self.rows.values())
+            for path in sorted(paths):
+                with open(path, "rb") as stream:
+                    checksum.update(hashlib.file_digest(stream, "sha256").digest())
+        else:
+            pool = self.train.dataset
+            for tensor in (pool.data, pool.targets):
+                checksum.update(tensor.contiguous().numpy())
+            if legacy:
+                # v0.7.0 included the official test tensors in the hash only.
+                from torchvision.datasets import MNIST
+
+                old = MNIST(pool.root, train=False)
+                for tensor in (old.data, old.targets):
+                    checksum.update(tensor.contiguous().numpy())
+            for subset in (self.train, self.valid):
+                checksum.update(len(subset).to_bytes(8, "little"))
+                checksum.update(torch.as_tensor(subset.indices, dtype=torch.int64).numpy())
+        return checksum.hexdigest()

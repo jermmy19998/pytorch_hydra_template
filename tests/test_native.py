@@ -483,3 +483,89 @@ def test_checkpoint_period_and_retention(tmp_path, period, keep, expected):
     }
     assert torch.load(tmp_path / "best.ckpt", weights_only=True)["epoch"] == 0
     assert torch.load(tmp_path / "last.ckpt", weights_only=True)["epoch"] == 4
+
+
+@pytest.mark.parametrize("seed", [0, 42, -1, 2**32 + 7])
+def test_seed_matches_original_streams(seed):
+    import random
+
+    import numpy as np
+
+    from source.utils.runtime import seed_everything
+
+    seed_everything(seed)
+    assert random.random() == random.Random(seed).random()
+    assert np.random.random() == np.random.RandomState(seed % 2**32).random()
+    expected = torch.rand(4, generator=torch.Generator().manual_seed(seed))
+    assert torch.equal(torch.rand(4), expected)
+
+
+def test_detection_empty_predictions_and_targets():
+    from source.engine.metrics import coco_scores
+
+    empty = {"boxes": [], "labels": [], "scores": []}
+    truth = {"boxes": [[1, 1, 5, 5]], "labels": [1]}
+    assert coco_scores([(empty, truth)]) == {"map": 0.0, "map50": 0.0}
+    with pytest.raises(ValueError, match="annotated object"):
+        coco_scores([(empty, {"boxes": [], "labels": []})])
+
+
+def test_volume_metrics_with_missing_classes():
+    import math
+
+    from source.engine.aggregation import volume_metrics
+
+    scores = volume_metrics({1: {"target": 2, "probs": [0.8, 0.2, 0.0]}})
+    assert scores == pytest.approx({"volume_acc": 0.0, "volume_loss": -math.log(1e-15)})
+
+
+def test_coco_recall_threshold_matches_official_evaluator():
+    from source.engine.metrics import coco_scores
+
+    truth = {"boxes": [[0, 0, 5, 5]], "labels": [1]}
+    hit = {**truth, "scores": [1.0]}
+    miss = {"boxes": [], "labels": [], "scores": []}
+    scores = coco_scores([(hit, truth)] * 3 + [(miss, truth)] * 2)
+    # Three hits out of five include the 0.60 bin on the official 101-point grid.
+    assert scores == pytest.approx({"map": 61 / 101, "map50": 61 / 101})
+
+
+def test_custom_task_four_edit_points(cfg_train, tmp_path, monkeypatch):
+    from PIL import Image
+
+    from source.dataset.classification_dataset import ClassificationDataset
+    from source.engine import classification_engine, loss, metrics
+
+    # A new label schema, criterion, metric and model output without a task registry.
+    manifest = tmp_path / "samples.csv"
+    rows = ["filepath,fold,grade"]
+    for i in range(8):
+        Image.new("L", (28, 28), 30 * i).save(tmp_path / f"{i}.png")
+        rows.append(f"{i}.png,{i // 4},{'high' if i % 2 else 'low'}")
+    manifest.write_text("\n".join(rows) + "\n")
+    cfg_train.data.fold_csv = str(manifest)
+    cfg_train.metric.monitor = "val/error_rate"
+    cfg_train.metric.mode = "min"
+    HydraConfig().set_config(cfg_train)
+
+    class ErrorRate(metrics.ClassificationMetrics):
+        def compute(self, *, sync_dist=True):
+            result = super().compute(sync_dist=sync_dist)
+            return {"loss": result["loss"], "error_rate": 1 - result["acc"]}
+
+    monkeypatch.setattr(
+        ClassificationDataset, "target", lambda self, row: int(row["grade"] == "high")
+    )
+    monkeypatch.setattr(loss, "build_loss", lambda *_: torch.nn.MultiMarginLoss())
+    monkeypatch.setattr(metrics, "build_meter", lambda *_: ErrorRate)
+    monkeypatch.setattr(classification_engine, "model_output", lambda model, x: model(x)[:, :2])
+    scores, objects = train(cfg_train)
+    assert isinstance(objects["criterion"], torch.nn.MultiMarginLoss)
+    assert {"train/error_rate", "val/error_rate", "oof/error_rate"} <= scores.keys()
+    with (tmp_path / "oof.csv").open() as stream:
+        held = list(csv.DictReader(stream))
+    assert [row["target"] for row in held] == ["0", "1", "0", "1"]
+    assert "prob_1" in held[0] and "prob_2" not in held[0]
+    report = json.loads((tmp_path / "fold_0/checkpoints/best.json").read_text())
+    assert report["monitor"] == "val/error_rate"
+    assert report["score"] == pytest.approx(float(scores["oof/error_rate"]))

@@ -3,8 +3,9 @@
 from collections import defaultdict
 
 import numpy as np
+from more_itertools import roundrobin
 
-from source.dataset.components.manifest import identifier
+from source.folds import identifier
 
 
 def pool(values, method, k, weights=None):
@@ -73,16 +74,16 @@ def aggregate(records, probabilities, method, k=5, *, labeled=True):
 
 
 def volume_metrics(volumes):
+    from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
+
     rows = list(volumes.values())
     y = np.array([r["target"] for r in rows])
     p = np.array([r["probs"] for r in rows])
     scores = {
-        "volume_acc": float((p.argmax(1) == y).mean()),
-        "volume_loss": float(-np.log(np.clip(p[np.arange(len(y)), y], 1e-15, 1)).mean()),
+        "volume_acc": float(accuracy_score(y, p.argmax(1))),
+        "volume_loss": float(log_loss(y, p.clip(1e-15, 1), labels=np.arange(p.shape[1]))),
     }
     if p.shape[1] == 2 and len(set(y)) == 2:
-        from sklearn.metrics import roc_auc_score
-
         scores["volume_auc"] = float(roc_auc_score(y, p[:, 1]))
     return scores
 
@@ -94,7 +95,7 @@ def validation_volumes(rows, predictions, method, k, *, distributed=False):
     if distributed and dist.is_initialized():
         shards = [None] * dist.get_world_size()
         dist.all_gather_object(shards, values)
-        values = [shards[i % len(shards)][i // len(shards)] for i in range(sum(map(len, shards)))]
+        values = list(roundrobin(*shards))
     if len(values) != len(rows):
         raise ValueError("Volume evaluation requires the complete validation fold in sample order")
     return aggregate(rows, values, method, k)
@@ -109,7 +110,10 @@ def validate_labels(cfg, data):
         if (
             cfg.task in ("classification", "regression")
             and data.external
-            and not all(str(row.get("target", "")) for row in data.rows.values())
+            and any(
+                str(row.get("volume_target", "")) and not str(row.get("target", ""))
+                for row in data.rows.values()
+            )
         ):
             raise ValueError(
                 "Missing target; use aggregation and volume_target for weak supervision"

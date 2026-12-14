@@ -10,7 +10,7 @@ from hydra.core.hydra_config import HydraConfig
 from omegaconf import OmegaConf
 from PIL import Image
 
-from source.dataset.components.folds import selected_folds
+from source.folds import selected_folds
 from source.inference import inference
 from source.oof import merge_oof
 from source.train import train
@@ -117,7 +117,7 @@ def test_bad_folds(cfg_train, folds):
 
 
 def test_fold_shorthand(cfg_train):
-    from source.dataset.components.folds import fold_overrides
+    from source.folds import fold_overrides
 
     assert fold_overrides(["fold=2"]) == ["fold=[2]"]
     assert fold_overrides(["fold=0,3", "seed=42"]) == ["fold=[0,3]", "seed=42"]
@@ -257,8 +257,8 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
 
     from hydra import compose, initialize
 
-    from source.analyze import analyze
-    from source.dataset.components.manifest import read_rows
+    from source.analyze import load_oof
+    from source.folds import read_rows
     from source.inference import checkpoint_paths
 
     manifest = tmp_path / "custom.csv"
@@ -302,19 +302,20 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
         cfg = compose(
             config_name="analyze",
             overrides=[
-                "mode=oof",
                 "level=volume",
                 "launch=false",
                 f"cv_dir={run}",
                 f"paths.output_dir={tmp_path}/result",
             ],
         )
-        report = analyze(cfg)
-        assert report["results"]["prediction"]["accuracy"] == summary["oof_volume_acc"]
-        assert Path(rows(tmp_path / "result/samples.csv")[0]["viewer"]).is_file()
-        cfg.level = "slice"
+        _, volumes = load_oof(cfg)
+        assert len(volumes) == 5
+        assert (
+            sum(v["target"] == v["prediction"] for v in volumes) / 5 == summary["oof_volume_acc"]
+        )
+        cfg.level = "sample"
         with pytest.raises(ValueError, match="slice labels"):
-            analyze(cfg)
+            load_oof(cfg)
         opts = [
             f"cv_dir={run}",
             f"input_csv={run}/fold.csv",
@@ -331,11 +332,11 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
         with pytest.raises(ValueError, match="changed"):
             checkpoint_paths(job)
         with pytest.raises(ValueError, match="changed"):
-            analyze(cfg)
+            load_oof(cfg)
 
 
 def test_fold_csv_generation_and_protection(tmp_path):
-    from source.dataset.components.manifest import check_groups, read_rows, write_rows
+    from source.folds import check_groups, read_rows, write_rows
     from source.gen_fold import generate
 
     samples = {i: {"sample_id": i, "target": i % 2, "group_id": str(i // 2)} for i in range(24)}
@@ -368,49 +369,26 @@ def test_volume_pooling(method, expected):
     assert probs.sum() == pytest.approx(1)
 
 
-def test_volume_segmentation_reconstruction(tmp_path):
+def test_volume_inputs_and_fold_boundaries(tmp_path):
     import numpy as np
-    from hydra import compose, initialize
 
-    from source.analyze import analyze
+    from source.utils.volumes import neighbors, plane, volume
 
-    with initialize(version_base="1.3", config_path="../configs"):
-        review = compose(
-            config_name="analyze",
-            overrides=[
-                "launch=false",
-                f"manifest={tmp_path}/masks.csv",
-                f"paths.output_dir={tmp_path}/analysis",
-            ],
-        )
-    from source.analysis.segmentation import mask_metrics
-
-    a = np.zeros((3, 6, 7), dtype=np.uint8)
-    a[0, 3, 3] = 1
-    b = np.roll(a, 1, axis=0)
-    metrics = mask_metrics(a, b, [2, 1, 1], 1)
-    assert metrics["hd95"] == 2 and metrics["surface_dice"] == 0
-    assert mask_metrics(a, a, [2, 1, 1], 0)["dice"] == 1
-    assert mask_metrics(a, b * 0, None, 0)["hd95"] is None
-    review.mode = "segmentation"
-    review.level = "volume"
-    review.cv_dir = None
-    review.spacing = [2, 1, 1]
-    for key, arr in [("mask", a), ("pred", b)]:
-        np.save(tmp_path / f"{key}.npy", arr)
-        for z, item in enumerate(arr):
-            Image.fromarray(item).save(tmp_path / f"{key}{z}.png")
-    csv_path = Path(review.manifest)
-    csv_path.write_text("sample_id,fold,mask_path,prediction_path\nv,4,mask.npy,pred.npy\n")
-    direct = analyze(review)
-    csv_path.write_text(
-        "sample_id,fold,volume_id,slice_id,mask_path,prediction_path\n"
-        + "".join(f"s{z},4,v,{z},mask{z}.png,pred{z}.png\n" for z in [2, 0, 1])
-    )
-    assert analyze(review) == direct
-    csv_path.write_text(csv_path.read_text().replace("s1,4,v,1", "s1,4,v,5"))
-    with pytest.raises(ValueError, match="missing slices"):
-        analyze(review)
+    path = tmp_path / "volume.npy"
+    data = np.arange(3 * 6 * 7).reshape(3, 6, 7)
+    np.save(path, data)
+    rows = [
+        {"filepath": path, "sample_id": i, "volume_id": "v", "fold": 1, "slice_id": i}
+        for i in (2, 0, 1)
+    ]
+    assert np.array_equal(volume({"filepath": path}), data)
+    assert np.array_equal(plane(rows[0]), data[2])
+    assert [r["slice_id"] for r in neighbors(rows)[1]] == [0, 1, 2]
+    with pytest.raises(ValueError, match="Duplicate slice_id"):
+        neighbors(rows + [rows[0]])
+    rows[0]["fold"] = 2
+    with pytest.raises(ValueError, match="crosses folds"):
+        neighbors(rows)
 
 
 @pytest.mark.parametrize("task", ["segmentation", "detection"])
@@ -496,7 +474,7 @@ def test_spatial_folds_and_inference(tmp_path, task):
 
 
 def test_spatial_metrics_and_box_contract():
-    from source.dataset.components.spatial import boxes
+    from source.dataset.detection_dataset import boxes
     from source.engine.metrics import SegmentationMetrics, coco_scores
 
     truth = {"boxes": [[0, 0, 8, 9]], "labels": [1]}

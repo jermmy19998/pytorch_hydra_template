@@ -4,9 +4,8 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
+from source.dataset.dataloader import build_loaders, set_loader_epoch
 from source.dataset.dataset import build_datasets
-from source.dataset.loader import build_loaders
-from source.utils.seed import set_loader_epoch
 
 
 @pytest.mark.parametrize("batch_size", [4, 8])
@@ -71,8 +70,8 @@ def test_no_fallback_without_csv(cfg_train, tiny_mnist):
 
 
 def test_named_holdout_matches_manifest(cfg_train, tiny_mnist):
-    from source.dataset.components.folds import selected_folds
-    from source.dataset.loader import oof_loader
+    from source.dataset.dataloader import oof_loader
+    from source.folds import selected_folds
 
     path = tiny_mnist / "fold.csv"
     path.write_text("sample_id,fold\n7,valid\n12,train\n2,valid\n9,train\n")
@@ -94,3 +93,54 @@ def test_csv_identity_and_fingerprint(cfg_train, tiny_mnist):
     assert original.valid.indices == changed.valid.indices
     assert original.fingerprint() != changed.fingerprint()
     assert original.state_dict() != changed.state_dict()
+
+
+@pytest.mark.parametrize("flip,axis", [("horizontal_flip", -1), ("vertical_flip", -2)])
+def test_split_transforms(cfg_train, flip, axis):
+    from source.dataset.dataloader import oof_loader
+
+    data = cfg_train.data
+    data.transforms[flip] = 1.0
+    split = build_datasets(data, 0)
+    pool = split.train.dataset
+    x, y = pool[split.train.indices[0]]
+    images, labels = next(iter(DataLoader(split.train, batch_size=1)))
+    assert torch.equal(images[0], x.flip(axis)) and labels[0].item() == y
+    x, y = pool[split.valid.indices[0]]
+    _, valid = build_loaders(data, split)
+    for loader in (valid, oof_loader(data, split, 1)):
+        images, labels = next(iter(loader))
+        assert torch.equal(images[0], x) and labels[0].item() == y
+
+
+def test_custom_valid_transform_reaches_oof(cfg_train, monkeypatch):
+    from torchvision.transforms import v2
+
+    from source.dataset.dataloader import oof_loader
+
+    monkeypatch.setattr(
+        "source.dataset.dataset.valid_transform", lambda config: v2.RandomHorizontalFlip(p=1.0)
+    )
+    data = cfg_train.data
+    split = build_datasets(data, 0)
+    x, _ = split.valid.dataset[split.valid.indices[0]]
+    images, _ = next(iter(oof_loader(data, split, 1)))
+    assert torch.equal(images[0], x.flip(-1))
+    assert torch.equal(split.train[0][0], split.train.dataset[split.train.indices[0]][0])
+
+
+def test_relative_csv_paths_without_sample_ids(cfg_train, tmp_path):
+    from PIL import Image
+
+    for name, value in [("a", 0), ("b", 255)]:
+        Image.new("L", (8, 8), value).save(tmp_path / f"{name}.png")
+    path = tmp_path / "fold.csv"
+    path.write_text("filepath,fold,target\na.png,train,0\nb.png,valid,1\n")
+    cfg_train.data.fold_csv = str(path)
+    split = build_datasets(cfg_train.data, "valid")
+    x, y = split.train[0]
+    z, label = split.valid[0]
+    assert y == 0 and label == 1
+    assert x.shape == z.shape == (1, 28, 28)
+    assert x.max() < z.min()
+    assert split.valid.records[0]["filepath"] == str(tmp_path / "b.png")

@@ -1,5 +1,6 @@
 import hydra
 from hydra.core.hydra_config import HydraConfig
+from hydra.utils import call as initialize
 from omegaconf import DictConfig
 
 from source.dataset.dataset import build_datasets
@@ -16,7 +17,7 @@ def test_train_config(cfg_train: DictConfig) -> None:
     HydraConfig().set_config(cfg_train)
 
     assert build_datasets(cfg_train.data, cfg_train.fold).valid
-    hydra.utils.instantiate(cfg_train.model)
+    initialize(cfg_train.model)
     assert "_target_" not in cfg_train.trainer
     assert cfg_train.trainer.devices == 1
 
@@ -102,7 +103,7 @@ def test_generate_folds_from_config(tmp_path):
     import pytest
     from hydra.errors import ConfigCompositionException
 
-    from source.dataset.components.manifest import read_rows
+    from source.folds import read_rows
     from source.gen_fold import main
 
     source = tmp_path / "samples.csv"

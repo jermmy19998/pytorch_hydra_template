@@ -1,7 +1,9 @@
 """Task metrics with support for uneven DDP evaluation shards."""
 
 import torch
+from more_itertools import flatten
 from torch import distributed as dist
+from torch.nn import functional as F
 
 
 def _reduced(values, sync_dist):
@@ -41,11 +43,11 @@ class RegressionMetrics:
 
     @torch.no_grad()
     def update(self, loss, predictions, targets):
-        errors = predictions.float().reshape(-1) - targets.float().reshape(-1)
+        pred, truth = predictions.float().reshape(-1), targets.float().reshape(-1)
         count = targets.numel()
         self.totals[0] += loss.detach().float() * count
-        self.totals[1] += errors.abs().sum()
-        self.totals[2] += errors.square().sum()
+        self.totals[1] += F.l1_loss(pred, truth, reduction="sum")
+        self.totals[2] += F.mse_loss(pred, truth, reduction="sum")
         self.totals[3] += count
 
     def compute(self, *, sync_dist=True):
@@ -54,13 +56,6 @@ class RegressionMetrics:
         if not count:
             raise ValueError("No samples in epoch")
         return {"loss": loss / count, "mae": absolute / count, "rmse": (squared / count) ** 0.5}
-
-
-def loss_meter(device, task="classification", num_classes=2):
-    from .tasks import TASKS
-
-    options = {"num_classes": num_classes} if task == "segmentation" else {}
-    return TASKS[task].meter(device, **options)
 
 
 class SegmentationMetrics:
@@ -113,7 +108,7 @@ class DetectionMetrics:
             return
         for pred, gt in zip(predictions, targets, strict=True):
             self.pairs.append(
-                tuple({k: v.tolist() for k, v in item.items()} for item in (pred, gt))
+                tuple({k: v.detach().cpu() for k, v in item.items()} for item in (pred, gt))
             )
 
     def compute(self, *, sync_dist=True):
@@ -126,51 +121,63 @@ class DetectionMetrics:
             with torch.inference_mode(False):
                 shards = [None] * dist.get_world_size()
                 dist.all_gather_object(shards, pairs)
-            pairs = [item for shard in shards for item in shard]
+            pairs = list(flatten(shards))
         return coco_scores(pairs)
 
 
 def coco_scores(pairs):
-    """Pass original pixel-space boxes to the official COCO evaluator."""
-    import contextlib
-    import io
+    """Evaluate already gathered XYXY boxes without a second distributed sync."""
+    from pycocotools.cocoeval import Params
+    from torchmetrics.detection import MeanAveragePrecision
 
-    from pycocotools.coco import COCO
-    from pycocotools.cocoeval import COCOeval
-    from torchvision.ops import box_convert
-
-    annotations, results = [], []
-    for i, (pred, truth) in enumerate(pairs):
-        for record, items in ((pred, results), (truth, annotations)):
-            xywh = box_convert(torch.tensor(record["boxes"]).reshape(-1, 4), "xyxy", "xywh")
-            for j, (box, label) in enumerate(zip(xywh.tolist(), record["labels"], strict=True)):
-                item = {
-                    "image_id": i,
-                    "category_id": label,
-                    "bbox": box,
-                    "area": box[2] * box[3],
-                    "iscrowd": 0,
-                    "id": len(items) + 1,
-                }
-                if "scores" in record:
-                    item["score"] = record["scores"][j]
-                items.append(item)
-    if not annotations:
+    if not any(len(gt["labels"]) for _, gt in pairs):
         raise ValueError("COCO AP requires at least one annotated object in the validation set")
-    if not results:
+    if not any(len(pred["labels"]) for pred, _ in pairs):
         return {"map": 0.0, "map50": 0.0}
-    with contextlib.redirect_stdout(io.StringIO()):
-        truth = COCO()
-        truth.dataset = {
-            "images": [{"id": i} for i in range(len(pairs))],
-            "annotations": annotations,
-            "categories": [
-                {"id": label} for label in sorted({a["category_id"] for a in annotations})
-            ],
+
+    def tensors(item):
+        result = {
+            "boxes": torch.as_tensor(item["boxes"], dtype=torch.float32).reshape(-1, 4),
+            "labels": torch.as_tensor(item["labels"], dtype=torch.long),
         }
-        truth.createIndex()
-        evaluator = COCOeval(truth, truth.loadRes(results), "bbox")
-        evaluator.evaluate()
-        evaluator.accumulate()
-        evaluator.summarize()
-    return {"map": float(evaluator.stats[0]), "map50": float(evaluator.stats[1])}
+        if "scores" in item:
+            result["scores"] = torch.as_tensor(item["scores"], dtype=torch.float32)
+        return result
+
+    # Keep COCO's float64 thresholds: rounding e.g. 0.60 changes recall bins.
+    coco = Params("bbox")
+    metric = MeanAveragePrecision(
+        iou_thresholds=coco.iouThrs.tolist(),
+        rec_thresholds=coco.recThrs.tolist(),
+        sync_on_compute=False,
+    )
+    predictions, targets = zip(*pairs, strict=True)
+    metric.update(list(map(tensors, predictions)), list(map(tensors, targets)))
+    scores = metric.compute()
+    return {"map": float(scores["map"]), "map50": float(scores["map_50"])}
+
+
+METERS = {
+    "classification": ClassificationMetrics,
+    "regression": RegressionMetrics,
+    "segmentation": SegmentationMetrics,
+    "detection": DetectionMetrics,
+}
+
+
+def loss_meter(device, task="classification", num_classes=2):
+    options = {"num_classes": num_classes} if task == "segmentation" else {}
+    return METERS[task](device, **options)
+
+
+def build_meter(config, task):
+    """Return a factory that creates a fresh metric accumulator for each epoch."""
+    from hydra.utils import call as initialize
+
+    target = config._target_
+    known = {f"{cls.__module__}.{cls.__name__}": name for name, cls in METERS.items()}
+    if known.get(target, task) != task or (
+        task == "detection" and target == f"{__name__}.loss_meter"
+    ):
+        raise ValueError(f"Incompatible metric for task={task}: {target}")
+    return initialize(config)

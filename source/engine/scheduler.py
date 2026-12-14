@@ -1,6 +1,6 @@
 """Build native timm schedulers; all configured durations are in epochs."""
 
-from hydra.utils import instantiate
+from hydra.utils import call as initialize
 from omegaconf import OmegaConf
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
@@ -36,7 +36,7 @@ def build_scheduler(config, optimizer, updates_per_epoch=1):
             if interval != "epoch":
                 raise ValueError("plateau requires scheduler.interval=epoch")
             opts.update(decay_rate=opts.pop("factor"), patience_t=opts.pop("patience"))
-    return instantiate(opts, _partial_=True)(optimizer=optimizer)
+    return initialize(opts, _partial_=True)(optimizer=optimizer)
 
 
 def step_scheduler(scheduler, config, metrics, validated, epoch):

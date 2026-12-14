@@ -13,23 +13,25 @@ from omegaconf import DictConfig, ListConfig
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision.datasets import MNIST
+from torchvision.datasets.folder import IMG_EXTENSIONS
 
 if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
     rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
+from hydra.utils import call as initialize
+
 from source import engine
 from source.config import CONFIG_DIR
-from source.dataset.components.images import CSVImages
-from source.dataset.components.manifest import check_groups, digest, fold_id, read_rows
-from source.dataset.components.spatial import SpatialImages
-from source.dataset.components.transforms import mnist_transforms
+from source.dataset.dataset import dataset_class
+from source.dataset.transforms import mnist_transforms
 from source.engine.aggregation import aggregate
 from source.engine.checkpoint import load_weights
+from source.engine.distributed import build_device
+from source.folds import check_groups, digest, fold_id, read_rows
 from source.oof import write_predictions, write_spatial, write_volumes
-from source.utils.factory import build_device
-from source.utils.precision import amp_dtype_for
+from source.utils.runtime import amp_dtype_for
 
 log = logging.getLogger(__name__)
 
@@ -39,9 +41,8 @@ class InferenceImages(Dataset):
 
     def __init__(self, directory, transforms=None):
         self.root = Path(directory)
-        extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
         self.files = sorted(
-            p for p in self.root.rglob("*") if p.is_file() and p.suffix.lower() in extensions
+            p for p in self.root.rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXTENSIONS
         )
         if not self.files:
             raise ValueError(f"No supported images under {self.root}")
@@ -182,18 +183,10 @@ def inference(cfg: DictConfig):
         rows = read_rows(input_csv, cfg.data.columns, require_fold=False, root=cfg.data.image_root)
         if all("fold" in row for row in rows.values()):
             check_groups(rows)
-        if spatial:
-            cfg.data.image_size = settings.get("image_size", cfg.data.image_size)
-            cfg.data.transforms = transforms
-            dataset = SpatialImages(rows, cfg.data, predict=True)
-        else:
-            dataset = CSVImages(
-                rows,
-                settings.get("input_type", cfg.data.input_type),
-                settings.get("image_size", cfg.data.image_size),
-                predict=True,
-                transforms=transforms,
-            )
+        cfg.data.input_type = settings.get("input_type", cfg.data.input_type)
+        cfg.data.image_size = settings.get("image_size", cfg.data.image_size)
+        cfg.data.transforms = transforms
+        dataset = dataset_class(task)(rows, cfg.data, predict=True)
         ids = list(rows)
     elif cfg.input_dir is not None:
         dataset = InferenceImages(cfg.input_dir, transforms)
@@ -208,10 +201,10 @@ def inference(cfg: DictConfig):
         batch_size=cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
-        collate_fn=list if task == "detection" else None,
+        collate_fn=getattr(dataset, "predict_collate", None),
     )
     device = build_device(cfg.trainer)
-    model = hydra.utils.instantiate(cfg.model).to(device)
+    model = initialize(cfg.model).to(device)
     dtype = amp_dtype_for(device, cfg.trainer.get("precision", 32))
     probabilities = ensemble(model, loader, paths, device, dtype, task)
     if method != "none":

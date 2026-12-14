@@ -1,4 +1,5 @@
 import logging
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -6,6 +7,7 @@ import rich
 import rich.syntax
 import rich.tree
 from hydra.core.hydra_config import HydraConfig
+from more_itertools import first_true
 from omegaconf import DictConfig, OmegaConf, open_dict
 from rich.console import Console
 from rich.prompt import Prompt
@@ -18,10 +20,10 @@ log = RankedLogger(__name__, rank_zero_only=True)
 
 def job_log_handler():
     """Find the Hydra job log, not third-party or test capture handlers."""
-    for handler in logging.getLogger().handlers:
-        if isinstance(handler, logging.FileHandler) and handler.name == "file":
-            return handler
-    return None
+    return first_true(
+        logging.getLogger().handlers,
+        pred=lambda h: isinstance(h, logging.FileHandler) and h.name == "file",
+    )
 
 
 def print_report(content, *, console=None, soft_wrap=False):
@@ -111,3 +113,13 @@ def enforce_tags(cfg: DictConfig, save_to_file: bool = False) -> None:
     if save_to_file:
         with open(Path(cfg.paths.output_dir, "tags.log"), "w") as file:
             rich.print(cfg.tags, file=file)
+
+
+def extras(cfg):
+    options = cfg.get("extras") or {}
+    if options.get("ignore_warnings"):
+        warnings.filterwarnings("ignore")
+    if options.get("enforce_tags"):
+        enforce_tags(cfg, save_to_file=True)
+    if options.get("print_config"):
+        print_config_tree(cfg, resolve=True, save_to_file=True)

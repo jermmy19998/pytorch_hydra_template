@@ -15,11 +15,10 @@ else:
 
 
 from source.config import CONFIG_DIR
-from source.dataset.components.manifest import check_groups, read_rows, write_rows
+from source.folds import check_groups, read_rows, write_rows
 
 
 def generate(rows, n, seed, strategy):
-    import numpy as np
     from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 
     values = list(rows.values())
@@ -49,7 +48,7 @@ def generate(rows, n, seed, strategy):
     if strategy not in splitters:
         raise ValueError(f"Unknown strategy: {strategy}")
     splitter = splitters[strategy](n_splits=n, shuffle=True, random_state=seed)
-    splits = splitter.split(np.arange(len(rows)), labels, groups if "group" in strategy else None)
+    splits = splitter.split(values, labels, groups if "group" in strategy else None)
     for fold, (_, indices) in enumerate(splits, 1):
         for i in indices:
             values[i]["fold"] = fold

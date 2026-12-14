@@ -26,32 +26,17 @@ inference:
   num_classes: ${preset.classes}
 analyze:
   defaults:
-  - data: mnist
-  - model: mnist
   - paths: default
   - hydra: default
   - help@hydra.help: analyze
   - _self_
   task_name: analyze
-  mode: dataset
-  level: sample
-  aggregation: auto
-  top_k: null
-  spacing: null
-  tolerance: 1.0
-  mask_class: null
-  fold: null
+  mode: errors
   cv_dir: null
-  runs: null
-  manifest: null
-  confidence: 0.0
+  fold: null
+  level: sample
   launch: true
   port: 5151
-  cache_dir: ${paths.data_dir}/analysis_cache
-  ckpt_path: null
-  similarity: null
-  method: pca
-  seed: 42
 
 groups:
   runtime:
@@ -552,22 +537,15 @@ groups:
   help:
     analyze:
       header: |
-        level=sample|slice|volume; fold=1 or a CSV fold name (default: all available).
-        data.fold_csv=auto|PATH; manifest=PATH overrides the run CSV. Map data.columns.FIELD=HEADER.
-        aggregation=auto|mean|max|topk_mean|vote|weighted_mean; top_k defaults to the run or 5.
-        mode=segmentation manifest=fold.csv level=volume requires mask_path,prediction_path.
-        spacing=[D,H,W] or [H,W] in array order, tolerance=1.0, mask_class=null (binary) or label ID.
-        Review classification samples with FiftyOne. Use launch=false for local reports only.
-        python source/analyze.py mode=dataset
-        python source/analyze.py mode=oof cv_dir=logs/cv
-        python source/analyze.py mode=errors cv_dir=logs/cv confidence=0.95
-        python source/analyze.py mode=mistakes cv_dir=logs/cv
-        python source/analyze.py mode=hardness cv_dir=logs/cv
-        python source/analyze.py mode=compare runs=logs/a,logs/b
-        python source/analyze.py mode=duplicates
-        python source/analyze.py mode=duplicates ckpt_path=model.ckpt similarity=0.995
-        python source/analyze.py mode=leakage manifest=images.csv
-        python source/analyze.py mode=embeddings ckpt_path=model.ckpt method=umap
+        Review held-out predictions with FiftyOne. Install with pip install -e '.[fiftyone]'.
+        cv_dir=PATH requires evaluation.json, fold.csv and oof.csv from training.
+        fold=null (all available) or a single fold ID. Task is read from evaluation.json.
+        level=sample (2D images) or volume (classification using oof_volume.csv and a representative slice).
+        mode=errors (default) ranks misclassifications, nonzero absolute errors, imperfect masks or FP/FN detections.
+        mode=all shows all samples. Metrics cover the full selection before filtering.
+        launch=true opens the local App on port=5151. launch=false prints metrics and up to ten sample IDs.
+        python source/analyze.py cv_dir=logs/cv
+        python source/analyze.py cv_dir=logs/cv fold=1 launch=false
     inference:
       header: |
         input_csv=images.csv reads sample_id,filepath and optional volume_id,slice_id.

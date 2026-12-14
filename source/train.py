@@ -19,13 +19,19 @@ if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 from source import engine
-from source.config import CONFIG_DIR
-from source.dataset.components.folds import selected_folds
-from source.dataset.components.manifest import freeze_manifest, training_rows
+from source.config import CONFIG_DIR, get_metric_value
+from source.dataset.dataloader import (
+    batch_count,
+    batch_limit,
+    batches,
+    build_loaders,
+    oof_loader,
+    set_loader_epoch,
+)
 from source.dataset.dataset import build_datasets
-from source.dataset.loader import build_loaders, oof_loader
+from source.engine import loss
+from source.engine import metrics as task_metrics
 from source.engine.aggregation import validate_labels, validation_volumes, volume_metrics
-from source.engine.averaging import build_average, update_swa
 from source.engine.callbacks import (
     EarlyStopping,
     ModelCheckpoint,
@@ -40,25 +46,22 @@ from source.engine.checkpoint import (
     resume_checkpoint,
     resume_signature,
 )
-from source.engine.distributed import distributed_cli, launch
+from source.engine.distributed import build_device, distributed_cli, launch, world_size, wrap_ddp
 from source.engine.engine import validate_accumulation
-from source.engine.loss import build_loss
-from source.engine.optimizer import build_optimizer
+from source.engine.optimizer import build_average, build_optimizer, update_swa
 from source.engine.scheduler import build_scheduler, step_scheduler
-from source.engine.tasks import validate_task
+from source.folds import freeze_manifest, selected_folds, training_rows
 from source.oof import aggregate_folds, save_oof
-from source.utils import extras, get_metric_value, parallel, task_wrapper
-from source.utils.config import batch_count, batch_limit, batches
-from source.utils.factory import (
-    build_components,
-    build_device,
-    find_callback,
-    world_size,
-    wrap_ddp,
+from source.utils import parallel
+from source.utils.console import extras
+from source.utils.logging import (
+    current_rank,
+    log_hyperparameters,
+    record_metrics,
+    run_metadata,
+    task_wrapper,
 )
-from source.utils.logging import current_rank, log_hyperparameters, record_metrics, run_metadata
-from source.utils.precision import amp_dtype_for, training_flags
-from source.utils.seed import set_loader_epoch
+from source.utils.runtime import amp_dtype_for, build_components, find_callback, training_flags
 from source.utils.snapshot import save_snapshot
 
 log = logging.getLogger(__name__)
@@ -71,7 +74,8 @@ def train(cfg: DictConfig):
         raise ValueError("Use inference.py for prediction; train and test switches were removed")
     if type(cfg.oof) is not bool:
         raise ValueError("oof must be true or false")
-    validate_task(cfg)
+    if cfg.data.task != cfg.task:
+        raise ValueError("data.task must match task")
     rows = training_rows(cfg.data)
     folds = selected_folds(cfg, rows)
     devices = parallel.fold_devices(cfg, folds) if cfg.parallel else []
@@ -127,8 +131,8 @@ def train_split(cfg: DictConfig, rows=None):
         data = build_datasets(cfg.data, cfg.fold, rows)
         model.to(device)
         evaluation_model = model
-        criterion = build_loss(cfg.loss, device)
-        meter = hydra.utils.instantiate(cfg.metric.meter)
+        criterion = loss.build_loss(cfg.loss, device, cfg.task)
+        meter = task_metrics.build_meter(cfg.metric.meter, cfg.task)
         progress = find_callback(callbacks, RichProgressBar) if primary else None
         if progress:
             stack.enter_context(progress.display(cfg.fold, cfg.get("parallel", False)))

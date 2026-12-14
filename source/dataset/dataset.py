@@ -1,122 +1,148 @@
-"""Build native PyTorch subsets from a frozen CSV, without generating assignments."""
+"""Read samples directly from fold.csv in manifest order."""
 
-import hashlib
-from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
-from torch.utils.data import Subset
+from PIL import Image
+from torch.utils.data import Dataset
 from torchvision.datasets import MNIST
+from torchvision.transforms import v2
+from torchvision.transforms.v2 import functional as F
 
-from .components.images import CSVImages
-from .components.manifest import digest, training_rows
-from .components.spatial import SpatialImages
-from .components.transforms import augmentation, mnist_transforms
+from source.folds import Split, training_rows
 
-
-@dataclass
-class Split:
-    """Two views of the same pool and the metadata needed for strict resume."""
-
-    train: Subset
-    valid: Subset
-    rows: dict
-    fold: int | str
-    input_type: str
-    image_size: int | list | None
-    external: bool
-
-    def state_dict(self):
-        return {
-            "fold": self.fold,
-            "fold_sha256": digest(self.rows),
-            "input_type": self.input_type,
-            "image_size": self.image_size,
-        }
-
-    def fingerprint(self, *, legacy=False):
-        checksum = hashlib.sha256(bytes.fromhex(digest(self.rows)))
-        if self.external:
-            paths = {r["filepath"] for r in self.rows.values()}
-            if getattr(self.train.dataset, "task", None) == "segmentation":
-                paths.update(row["mask_path"] for row in self.rows.values())
-            for path in sorted(paths):
-                with open(path, "rb") as stream:
-                    checksum.update(hashlib.file_digest(stream, "sha256").digest())
-        else:
-            pool = self.train.dataset
-            for tensor in (pool.data, pool.targets):
-                checksum.update(tensor.contiguous().numpy())
-            if legacy:
-                # v0.7.0 included the official test tensors in the hash only.
-                old = MNIST(pool.root, train=False)
-                for tensor in (old.data, old.targets):
-                    checksum.update(tensor.contiguous().numpy())
-            for subset in (self.train, self.valid):
-                checksum.update(len(subset).to_bytes(8, "little"))
-                checksum.update(torch.as_tensor(subset.indices, dtype=torch.int64).numpy())
-        return checksum.hexdigest()
+from .transforms import (
+    mnist_transforms,
+    normalization,
+    resize_input,
+    train_transform,
+    valid_transform,
+    validate_input,
+)
 
 
-class TrainSubset(Subset):
-    """Apply paired transforms only to training samples, including batched indexing."""
+class FoldDataset(Dataset):
+    """Share input loading and paired augmentation across tasks."""
 
-    def __init__(self, pool, indices, transform):
-        super().__init__(pool, indices)
-        self.transform = transform
+    collate_fn = None
+    predict_collate = None
+    drop_singleton = True
+    target = None
+
+    def __init__(self, rows, data, *, transform=None, mnist=None, predict=False):
+        self.records = list(rows.values())
+        self.dataset = mnist
+        self.indices = list(rows)
+        self.transform = None if isinstance(transform, v2.Identity) else transform
+        self.task = data.task
+        self.predict = predict
+        if mnist is not None:
+            return
+        validate_input(data)
+        self.kind, self.size = data.input_type, data.image_size
+        self.classes = data.num_classes
+        if not predict and self.target is not None:
+            self.labels = [self.target(row) for row in self.records]
+        self.normalize = normalization(data.transforms, rgb=True)
+        self.grayscale = mnist_transforms(data.transforms)
+        self.context = {}
+        if self.kind == "2.5d":
+            from source.utils.volumes import neighbors
+
+            self.context = neighbors(self.records)
+
+    def __len__(self):
+        return len(self.records)
 
     def __getitem__(self, index):
-        x, y = super().__getitem__(index)
-        return self.transform(x, y)
+        if self.dataset is not None:
+            x, y = self.dataset[self.indices[index]]
+        else:
+            row = self.records[index]
+            sample = self.prepare(row, self.read(row), index)
+            if self.predict:
+                return sample
+            x, y = sample
+        return self.transform(x, y) if self.transform else (x, y)
 
-    def __getitems__(self, indices):
-        return [self[i] for i in indices]
+    def prepare(self, row, image, index):
+        x = resize_input(image, self.size, self.normalize)
+        return x if self.predict else (x, self.labels[index])
+
+    @staticmethod
+    def label(row):
+        label = row.get("target")
+        if label in (None, ""):
+            label = row.get("volume_target")
+        if label in (None, ""):
+            raise ValueError("Missing target for sample " + str(row["sample_id"]))
+        return label
+
+    def read(self, row):
+        if self.kind == "rgb":
+            with Image.open(row["filepath"]) as image:
+                return F.to_dtype(F.to_image(image.convert("RGB")), torch.float32, scale=True)
+        from source.utils.volumes import plane, volume
+
+        if self.kind == "3d":
+            return torch.from_numpy(volume(row))[None]
+        channels = []
+        for sample in self.context.get(row["sample_id"], (row,)):
+            image = plane(sample)
+            if image.dtype != np.uint8:
+                image = image.astype(np.float32)
+            channels.append(self.grayscale(image).float())
+        return torch.cat(channels) if self.context else channels[0]
+
+
+def dataset_class(task):
+    from .classification_dataset import ClassificationDataset
+    from .detection_dataset import DetectionDataset
+    from .regression_dataset import RegressionDataset
+    from .segmentation_dataset import SegmentationDataset
+
+    return {
+        "classification": ClassificationDataset,
+        "regression": RegressionDataset,
+        "segmentation": SegmentationDataset,
+        "detection": DetectionDataset,
+    }[task]
 
 
 def build_datasets(data, fold, rows=None):
+    dataset = dataset_class(data.task)
     if rows is None:
         rows = training_rows(data)
-    external = any(r.get("filepath") for r in rows.values())
-    if external:
+    mnist = None
+    if any(row.get("filepath") for row in rows.values()):
         for row in rows.values():
             if not row.get("filepath") or not Path(row["filepath"]).is_file():
                 raise ValueError(f"Missing input image: {row.get('filepath')}")
-        if data.task in ("segmentation", "detection"):
-            pool = SpatialImages(rows, data)
-        else:
-            pool = CSVImages(
-                rows, data.input_type, data.image_size, data.task, transforms=data.transforms
-            )
     else:
         if data.task not in ("classification", "regression"):
             raise ValueError("Segmentation and detection require a filepath column")
-        pool = MNIST(data.data_dir, train=True, transform=mnist_transforms(data.transforms))
-    train, valid, held = [], [], []
+        mnist = MNIST(data.data_dir, train=True, transform=mnist_transforms(data.transforms))
+        for idx, row in rows.items():
+            if (
+                type(idx) is not int
+                or not 0 <= idx < len(mnist)
+                or (str(row.get("target", "")) and int(row["target"]) != int(mnist.targets[idx]))
+            ):
+                raise ValueError(f"Unknown MNIST ID or target mismatch: {idx}")
+    train, valid = {}, {}
     for pos, (idx, row) in enumerate(rows.items()):
-        if not external and (
-            type(idx) is not int
-            or not 0 <= idx < len(pool)
-            or (str(row.get("target", "")) and int(row["target"]) != int(pool.targets[idx]))
-        ):
-            raise ValueError(f"Unknown MNIST ID or target mismatch: {idx}")
-        index = pos if external else idx
-        if row["fold"] == fold:
-            valid.append(index)
-            held.append(row)
-        else:
-            train.append(index)
-    if not valid or not train:
+        subset = valid if row["fold"] == fold else train
+        subset[idx if mnist is not None else pos] = row
+    if not train or not valid:
         raise ValueError(f"Empty training or validation set for fold {fold}")
-    validation = Subset(pool, valid)
-    validation.records = held
     size = data.image_size
-    aug = augmentation(data.transforms)
     return Split(
-        TrainSubset(pool, train, aug) if aug else Subset(pool, train),
-        validation,
+        dataset(train, data, transform=train_transform(data.transforms), mnist=mnist),
+        dataset(valid, data, transform=valid_transform(data.transforms), mnist=mnist),
         rows,
         fold,
         data.input_type,
         list(size) if hasattr(size, "__iter__") else size,
-        external,
+        mnist is None,
     )
