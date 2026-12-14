@@ -121,7 +121,7 @@ gen_fold:
   input: null
   images: null
   data_dir: data
-  output: ${data_dir}/fold.csv
+  output: null  # fold.csv beside the input CSV, otherwise under data_dir
   columns: *columns
   strategy: auto
   num_folds: 5

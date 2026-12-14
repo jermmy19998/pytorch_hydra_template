@@ -27,16 +27,14 @@
 
 An **image classification** template built with native PyTorch and Hydra. The training and validation loops live in [engine.py](source/engine/engine.py). No Lightning required.
 
-## Adapt a dataset with AI
+## Complete a new task with AI
 
-1. **Fill in [TASK.md](TASK.md)**. Replace the placeholders with data paths, label meanings, existing folds, the primary metric and a runtime budget. Include the actual CSV header and 2–3 anonymized rows.
-2. **Open the repository root in your coding assistant** and send the message below. If it cannot read local files, attach your completed `TASK.md` and the [English prompt](docs/PROMPT.md#english).
+1. Fill in **one** brief: [English](TASK.md) or [简体中文](TASK.zh-CN.md). Describe your data, existing splits, deliverables, acceptance criteria and runtime budget.
+2. Open this repository in your coding assistant or provide a copy with the completed brief. Make the necessary anonymized samples accessible. For the English brief, send:
 
-   > Read `TASK.md` first, then follow the English instructions in `docs/PROMPT.md` to inspect the data and adapt the project. List the files you need to change and why, then implement. Ask before editing protected files. Validate within the stated budget and report reproducible Linux commands, actual results and any checks you could not run.
+   > Follow the English prompt in `docs/PROMPT.md` to complete `TASK.md` in this repository. Reuse existing settings and code, making only necessary changes. Ask before editing protected files. Implement and verify each acceptance criterion, then report commands, results and unverified items.
 
-3. **Review the results**. Check the column mapping, validation fold and primary metric. Confirm the OOF sample IDs match the validation set before starting a full run.
-
-For the next dataset, usually only `TASK.md` needs updating. Reuse `docs/PROMPT.md` for file permissions and validation requirements.
+3. Review the results and diff against your acceptance criteria. For the next task, update only the selected brief and reuse the [prompt and edit permissions](docs/PROMPT.md#english).
 
 ## Quick start
 
@@ -107,17 +105,19 @@ python source/train.py data.fold_csv=data/demo/fold.csv fold=all lr=0.001 epochs
 
 MNIST needs only `sample_id,fold`. For your own images, use zero-based `target` labels, set `num_classes` and match the model input shape.
 
+**Generate `fold.csv`**: `gen_fold.py` writes a new file beside the input CSV without editing it. It preserves the original headers, row and column order, values and relative paths, appending only `fold` numbered from `1` to `num_folds`. For a `train.csv` with header `id,image,label`, the output looks like this:
+
 ```csv
-sample_id,filepath,fold,target
-a,images/a.png,1,0
-b,images/b.png,2,1
+id,image,label,fold
+001,images/a.png,0,1
+002,images/b.png,1,2
 ```
 
-Use `group` to keep related samples together, `kfold` for random splits, or `keep` to import existing assignments. The generator refuses to overwrite an output unless `overwrite=true`.
+Column aliases only affect reading, so pass the same mappings for training. Use `group` to keep related samples together, `kfold` for random splits or `keep` to retain existing assignments. Replacing an existing output requires `overwrite=true`.
 
 ```bash
-python source/gen_fold.py input=data/images.csv strategy=group num_folds=5 seed=42
-python source/gen_fold.py input=data/existing.csv strategy=keep columns.fold=cv columns.filepath=image output=data/imported.csv
+python source/gen_fold.py input=data/train.csv columns.sample_id=id columns.filepath=image columns.target=label num_folds=5 seed=42
+python source/train.py data.fold_csv=data/fold.csv data.columns.sample_id=id data.columns.filepath=image data.columns.target=label num_classes=2 fold=all
 ```
 
 </details>
@@ -487,7 +487,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.10.1},
+  version = {0.10.2},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

@@ -1,47 +1,43 @@
-# Task brief / 任务说明
+# Task brief
 
-Fill in this section once per dataset, in English or Chinese. Replace the placeholders. Mark optional items `N/A` or `use defaults`. Do not include secrets or identifiable records.
+**English** | [简体中文](TASK.zh-CN.md)
 
-每次换数据只填下面这一份，中英文任选。替换尖括号内容，可选项写“不适用”或“沿用默认值”。不要填密钥或可识别个人身份的数据。
+Complete only one language version. Give the coding assistant this repository, your selected brief and the [adaptation prompt](docs/PROMPT.md#english). Use `keep defaults` or `N/A` where appropriate. Do not include secrets or identifiable samples.
 
-## 1. Objective / 任务目标
+## 1. What to deliver
 
-- Goal / 预测什么：<one prediction per image, slice, volume or other unit>
-- Labels / 标签含义与编码：<raw label → class ID → class name; missing label policy>
-- Primary metric / 主指标：<metric, averaging method, evaluation unit, min or max>
-- Acceptance criteria / 验收条件：<required outputs, checks and any score threshold>
+- Objective: <what to predict and whether one result represents an image, slice, volume or another unit>
+- Labels: <raw value → class ID → class name; missing and excluded values>
+- Primary metric: <name, averaging method, evaluation unit, maximize or minimize>
+- Required outputs: <checkpoint, OOF, inference file, columns, ordering, other deliverables>
+- Acceptance criteria: <what must run, how to verify it and any score threshold>
 
-## 2. Data / 数据格式
+## 2. Data and splits
 
-- Image root / 图像根目录：<path as seen by Linux or WSL>
-- Training CSV / 训练清单：<path to fold.csv or unsplit CSV>
-- Inference CSV / 无标签推理清单：<path or N/A>
-- Columns / 原始列名：<sample_id=..., filepath=..., target=..., fold=..., group_id=...>
-- Input / 输入：<file format, shape, channel order, dtype, range, resize and normalization>
-- Split / 划分：<existing fold IDs and validation fold; if not split, specify strategy, groups, seed, fold count and new output path>
-- Leakage constraints / 防泄漏要求：<which samples must stay together; exclusions or held-out test data>
+- Data root and training CSV: <Linux or WSL paths; how relative paths resolve>
+- Unlabeled inference data: <CSV or directory, if applicable>
+- Input: <format, shape, channels, dtype, range, resize and normalization>
+- Column meanings: <sample ID, path, label, fold, group and other relevant fields>
+- Split: <existing fold IDs and which to validate; if requesting new folds, specify strategy, count and seed>
+- New split output: write `fold.csv` next to the original CSV. Preserve all data and ordering, appending only `fold` starting at 1.
+- Leakage prevention: <groups to keep together, held-out test data and exclusions>
 
-Paste the actual header and 2–3 anonymized example rows below. Keep the original column names, value formats and relative paths.
-
-在下面粘贴真实表头和 2–3 行脱敏样例，保留原列名、值的格式和相对路径结构。
+Paste the real CSV header and 2–3 anonymized rows. Preserve column names and value formats.
 
 ```csv
-<replace with CSV header and sample rows>
+<replace with your header and sample rows>
 ```
 
-## 3. Experiment / 实验要求
+## 3. Constraints
 
-- Model / 模型：<architecture, pretrained weights, input and output shapes>
-- Training / 训练：<loss, augmentation restrictions, optimizer, learning rate, batch size, epochs, seed>
-- Validation / 验证：<aggregation, threshold, checkpoint monitor, expected OOF and inference columns>
-- Runtime / 运行限制：<device, time budget, allowed downloads, smoke test only or full run>
-- Additional permissions / 额外授权：<none by default; list exact protected paths and permitted changes if necessary>
+- Model and training: <required architecture, weights, augmentation, loss, optimizer, learning rate, batch size, epochs and seed; otherwise keep defaults>
+- Evaluation: <aggregation, decision threshold and checkpoint selection>
+- Execution budget: <device, time limit, smoke test or full training, permitted downloads>
+- Scope: <additional restrictions or explicitly approved exceptions by path; no exceptions by default>
 
-## Example / 示例（仅供参考）
+## Example only — not the assignment
 
-Two-class image classification. `0=normal`, `1=defect`. Use `data/parts/fold.csv` as-is, validate on `B`, and maximize image-level accuracy. Images are 28×28 grayscale PNGs. Run one CPU epoch only. No downloads or extra permissions.
-
-二分类，`0=正常`、`1=缺陷`。直接使用 `data/parts/fold.csv`，用 `B` 折验证，按图像级准确率最大化选择权重。输入为 28×28 灰度 PNG。只跑一个 CPU epoch，不下载资源，不额外授权。
+Classify 28×28 grayscale PNGs as normal (0) or defective (1). Read `data/parts/fold.csv` without changing it. Validate on fold `B`, maximize image accuracy and run one CPU epoch. Verify one OOF row per validation image. No downloads or extra file permissions.
 
 ```csv
 id,image,label,split
@@ -49,4 +45,4 @@ id,image,label,split
 002,images/002.png,1,B
 ```
 
-Column mapping / 列名映射：`data.columns.sample_id=id data.columns.filepath=image data.columns.target=label data.columns.fold=split`.
+Column mapping: `data.columns.sample_id=id data.columns.filepath=image data.columns.target=label data.columns.fold=split`.

@@ -30,7 +30,8 @@ def sort_key(value):
     return (isinstance(value, str), value)
 
 
-def read_rows(path, columns=None, *, require_fold=True, root=None):
+def read_rows(path, columns=None, *, require_fold=True, root=None, originals=None):
+    """Parse canonical rows, optionally retaining untouched CSV fields by sample ID."""
     path = Path(path).expanduser().resolve(strict=True)
     base = Path(root).resolve() if root else path.parent
     with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -58,6 +59,8 @@ def read_rows(path, columns=None, *, require_fold=True, root=None):
             if row.get("filepath"):
                 row["filepath"] = str((base / row["filepath"]).resolve())
             rows[idx] = row
+            if originals is not None:
+                originals[idx] = raw
     if not rows:
         raise ValueError("Empty CSV")
     return rows

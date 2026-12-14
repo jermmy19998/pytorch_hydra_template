@@ -27,16 +27,14 @@
 
 基于原生 PyTorch 和 Hydra 的**图像分类模板**。训练和验证循环在 [engine.py](source/engine/engine.py)，不依赖 Lightning。
 
-## 用 AI 接入新数据集
+## 用 AI 完成新任务
 
-1. **填写 [TASK.md](TASK.md)**。替换占位符，写清数据路径、标签含义、已有折划分、主指标和运行预算。粘贴真实 CSV 表头及 2–3 行脱敏样例。
-2. **在编程助手中打开仓库根目录**，发送下面这段话。助手无法读取本地文件时，请一并附上填写好的 `TASK.md` 和 [中文提示词](docs/PROMPT.md#chinese)。
+1. 填写[中文任务说明](TASK.zh-CN.md)或[英文任务说明](TASK.md)，**只选一份**。写明数据格式、已有划分、交付物、验收条件和运行预算。
+2. 在编程助手中打开本仓库，或提供仓库副本和已填写的任务说明。确保助手能访问必要的脱敏样本。下面以中文版为例：
 
-   > 请先读 `TASK.md`，再按 `docs/PROMPT.md` 的中文版检查数据并适配项目。先列出要改的文件和原因，再实施。需要改受保护文件时先征得我同意。按任务预算验证，给出可复现的 Linux 命令、实际结果和未验证项。
+   > 请按 `docs/PROMPT.md` 的中文提示词，在本仓库内完成 `TASK.zh-CN.md` 的任务。优先复用现有配置和代码，只做必要改动。需要修改受保护文件时先征得我同意。直接实施并逐项验证，交付运行命令、结果和未验证项。
 
-3. **检查结果**。核对列名映射、验证折和主指标，确认 OOF 样本 ID 与验证集一致，再启动完整训练。
-
-换数据集时，通常只需重填 `TASK.md`。`docs/PROMPT.md` 定义修改权限和验证要求，不必每次重写。
+3. 对照验收条件检查结果和代码差异。下次换任务只需更新选定的任务说明，[提示词和修改权限](docs/PROMPT.md#chinese)可以复用。
 
 ## 快速开始
 
@@ -107,17 +105,19 @@ python source/train.py data.fold_csv=data/demo/fold.csv fold=all lr=0.001 epochs
 
 MNIST 只需 `sample_id,fold`。自有图像的 `target` 从 0 开始，训练时设置 `num_classes`，并让模型输入尺寸匹配图像。
 
+**生成 `fold.csv`**：`gen_fold.py` 默认在输入 CSV 同目录新建 `fold.csv`，不改原文件。保留原表的列名、顺序、值和相对路径，只在末尾追加 `fold`，新折号从 `1` 到 `num_folds`。例如 `train.csv` 的原表头为 `id,image,label`，输出示意如下：
+
 ```csv
-sample_id,filepath,fold,target
-a,images/a.png,1,0
-b,images/b.png,2,1
+id,image,label,fold
+001,images/a.png,0,1
+002,images/b.png,1,2
 ```
 
-有关联的样本用 `group` 保持同折，随机划分用 `kfold`，导入已有划分用 `keep`。生成器默认不覆盖已有输出，除非指定 `overwrite=true`。
+列名映射只用于读取，因此训练时也要传同样的映射。`group` 保持关联样本同折，`kfold` 随机划分，`keep` 沿用已有折号。只有显式指定 `overwrite=true` 才能替换已有输出。
 
 ```bash
-python source/gen_fold.py input=data/images.csv strategy=group num_folds=5 seed=42
-python source/gen_fold.py input=data/existing.csv strategy=keep columns.fold=cv columns.filepath=image output=data/imported.csv
+python source/gen_fold.py input=data/train.csv columns.sample_id=id columns.filepath=image columns.target=label num_folds=5 seed=42
+python source/train.py data.fold_csv=data/fold.csv data.columns.sample_id=id data.columns.filepath=image data.columns.target=label num_classes=2 fold=all
 ```
 
 </details>
@@ -487,7 +487,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.10.1},
+  version = {0.10.2},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

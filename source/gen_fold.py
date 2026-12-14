@@ -58,8 +58,6 @@ def generate(rows, n, seed, strategy):
 
 
 def _source_rows(cfg):
-    if cfg.input:
-        return read_rows(cfg.input, cfg.columns, require_fold=cfg.strategy == "keep")
     if cfg.images:
         images = Path(cfg.images).expanduser()
         from torchvision.datasets.folder import IMG_EXTENSIONS
@@ -97,19 +95,31 @@ def main(cfg: DictConfig):
         raise ValueError("Choose either input or images")
     if type(cfg.overwrite) is not bool:
         raise ValueError("overwrite must be true or false")
-    output = Path(cfg.output).expanduser()
+    directory = (
+        Path(cfg.input).expanduser().parent if cfg.input else Path(cfg.data_dir).expanduser()
+    )
+    output = Path(cfg.output).expanduser() if cfg.output else directory / "fold.csv"
     if cfg.input and output.resolve() == Path(cfg.input).expanduser().resolve():
         raise ValueError("Never overwrite the input manifest")
     if output.exists() and not cfg.overwrite:
         raise FileExistsError(f"{output} already exists; set overwrite=true explicitly")
     if cfg.strategy == "keep" and not cfg.input:
         raise ValueError("strategy=keep requires input=CSV")
-    rows = _source_rows(cfg)
+    originals = {}
+    if cfg.input:
+        rows = read_rows(
+            cfg.input, cfg.columns, require_fold=cfg.strategy == "keep", originals=originals
+        )
+    else:
+        rows = _source_rows(cfg)
     if cfg.strategy == "keep":
         check_groups(rows)
     else:
         generate(rows, cfg.num_folds, cfg.seed, cfg.strategy)
-    write_rows(rows, output, overwrite=cfg.overwrite)
+    # Column aliases and resolved paths are for splitting only, not for export.
+    for idx, raw in originals.items():
+        raw["fold"] = rows[idx]["fold"]
+    write_rows(originals or rows, output, overwrite=cfg.overwrite)
 
     print(
         f"{output}: {len(rows)} samples; counts={dict(Counter(r['fold'] for r in rows.values()))}"

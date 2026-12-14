@@ -131,7 +131,8 @@ def test_generate_folds_from_config(tmp_path):
     main(cfg)
     output = tmp_path / "fold.csv"
     original = output.read_bytes()
-    assert {r["fold"] for r in read_rows(output).values()} == {1, 2, 3, 4}
+    assert original.startswith(b"id,fold\n")
+    assert {r["fold"] for r in read_rows(output, cfg.columns).values()} == {1, 2, 3, 4}
     with pytest.raises(FileExistsError):
         main(cfg)
     cfg.overwrite = True
@@ -140,3 +141,40 @@ def test_generate_folds_from_config(tmp_path):
     cfg.output = str(source)
     with pytest.raises(ValueError, match="Never overwrite"):
         main(cfg)
+
+
+def test_fold_csv_appends_only_fold(tmp_path):
+    import csv
+
+    from source.dataset.io import training_rows
+    from source.gen_fold import main
+
+    source = tmp_path / "train.csv"
+    records = [
+        ["image", "label", "note"],
+        *[[f"./imgs/{i:03}.png", str(i % 2), " a,b "] for i in range(12)],
+    ]
+    with source.open("w", newline="", encoding="utf-8-sig") as stream:
+        csv.writer(stream).writerows(records)
+    before = source.read_bytes()
+    with hydra.initialize(version_base="1.3", config_path="../configs"):
+        cfg = hydra.compose(
+            config_name="gen_fold",
+            overrides=[
+                f"input={source}",
+                "columns.filepath=image",
+                "columns.target=label",
+                "num_folds=3",
+            ],
+        )
+    main(cfg)
+    output = tmp_path / "fold.csv"
+    with output.open(newline="") as stream:
+        header, *rows = csv.reader(stream)
+    assert source.read_bytes() == before
+    assert header == [*records[0], "fold"]
+    assert [row[:-1] for row in rows] == records[1:]
+    assert {row[-1] for row in rows} == {"1", "2", "3"}
+    parsed = training_rows({"fold_csv": str(output), "columns": cfg.columns})
+    assert [r["fold"] for r in parsed.values()] == [int(r[-1]) for r in rows]
+    assert parsed["./imgs/000.png"]["filepath"] == str(tmp_path / "imgs/000.png")
