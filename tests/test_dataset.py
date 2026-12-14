@@ -71,7 +71,7 @@ def test_no_fallback_without_csv(cfg_train, tiny_mnist):
 
 def test_named_holdout_matches_manifest(cfg_train, tiny_mnist):
     from source.dataset.dataloader import oof_loader
-    from source.folds import selected_folds
+    from source.dataset.dataset import selected_folds
 
     path = tiny_mnist / "fold.csv"
     path.write_text("sample_id,fold\n7,valid\n12,train\n2,valid\n9,train\n")

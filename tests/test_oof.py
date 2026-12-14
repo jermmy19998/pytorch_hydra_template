@@ -10,7 +10,7 @@ from hydra.core.hydra_config import HydraConfig
 from omegaconf import OmegaConf
 from PIL import Image
 
-from source.folds import selected_folds
+from source.dataset.dataset import selected_folds
 from source.inference import inference
 from source.oof import merge_oof
 from source.train import train
@@ -117,7 +117,7 @@ def test_bad_folds(cfg_train, folds):
 
 
 def test_fold_shorthand(cfg_train):
-    from source.folds import fold_overrides
+    from source.engine.distributed import fold_overrides
 
     assert fold_overrides(["fold=2"]) == ["fold=[2]"]
     assert fold_overrides(["fold=0,3", "seed=42"]) == ["fold=[0,3]", "seed=42"]
@@ -224,41 +224,13 @@ def test_oof_requires_folds(cfg_train):
         train(cfg_train)
 
 
-def test_scalar_regression_oof_and_inference(tiny_mnist, tmp_path):
-    from hydra import compose, initialize
-
-    with initialize(version_base="1.3", config_path="../configs"):
-        opts = ["task=regression", f"paths.data_dir={tiny_mnist}", f"paths.output_dir={tmp_path}"]
-        cfg = compose(
-            config_name="train",
-            return_hydra_config=True,
-            overrides=[
-                *opts,
-                "fold=all",
-                "data.batch_size=8",
-                "trainer.max_epochs=1",
-            ],
-        )
-        HydraConfig().set_config(cfg)
-        metrics, _ = train(cfg)
-        predictions = rows(tmp_path / "oof.csv")
-        assert len(predictions) == 32
-        assert set(predictions[0]) == {"sample_id", "fold", "target", "prediction"}
-        errors = torch.tensor([float(r["prediction"]) - float(r["target"]) for r in predictions])
-        torch.testing.assert_close(metrics["oof/rmse"], errors.square().mean().sqrt())
-        torch.testing.assert_close(metrics["oof/mae"], errors.abs().mean())
-        config = compose(config_name="inference", overrides=[*opts, f"cv_dir={tmp_path}"])
-        assert inference(config).shape == (32,)
-        assert set(rows(tmp_path / "predictions.csv")[0]) == {"sample_id", "prediction"}
-
-
 def test_csv_volume_pipeline(cfg_train, tmp_path):
     from zipfile import ZipFile
 
     from hydra import compose, initialize
 
     from source.analyze import load_oof
-    from source.folds import read_rows
+    from source.dataset.io import read_rows
     from source.inference import checkpoint_paths
 
     manifest = tmp_path / "custom.csv"
@@ -336,7 +308,7 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
 
 
 def test_fold_csv_generation_and_protection(tmp_path):
-    from source.folds import check_groups, read_rows, write_rows
+    from source.dataset.io import check_groups, read_rows, write_rows
     from source.gen_fold import generate
 
     samples = {i: {"sample_id": i, "target": i % 2, "group_id": str(i // 2)} for i in range(24)}
@@ -372,7 +344,7 @@ def test_volume_pooling(method, expected):
 def test_volume_inputs_and_fold_boundaries(tmp_path):
     import numpy as np
 
-    from source.utils.volumes import neighbors, plane, volume
+    from source.dataset.io import neighbors, plane, volume
 
     path = tmp_path / "volume.npy"
     data = np.arange(3 * 6 * 7).reshape(3, 6, 7)
@@ -389,100 +361,3 @@ def test_volume_inputs_and_fold_boundaries(tmp_path):
     rows[0]["fold"] = 2
     with pytest.raises(ValueError, match="crosses folds"):
         neighbors(rows)
-
-
-@pytest.mark.parametrize("task", ["segmentation", "detection"])
-def test_spatial_folds_and_inference(tmp_path, task):
-    from hydra import compose, initialize
-
-    from source.dataset.dataset import build_datasets
-
-    manifest = tmp_path / "fold.csv"
-    with manifest.open("w", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(["sample_id", "filepath", "fold", "mask_path", "boxes", "labels"])
-        for i in range(4):
-            size = (64 + i, 64)
-            image = Image.new("RGB", size)
-            mask = Image.new("L", size)
-            image.paste("white", (0, 0, 16, 16))
-            mask.paste(1, (0, 0, 16, 16))
-            image.save(tmp_path / f"{i}.png")
-            mask.save(tmp_path / f"m{i}.png")
-            writer.writerow(
-                [
-                    i,
-                    f"{i}.png",
-                    i % 2,
-                    f"m{i}.png",
-                    "[[0,0,16,16]]" if i < 2 else "[]",
-                    "[1]" if i < 2 else "[]",
-                ]
-            )
-    root = tmp_path / "run"
-    with initialize(version_base="1.3", config_path="../configs"):
-        cfg = compose(
-            config_name="train",
-            return_hydra_config=True,
-            overrides=[
-                f"task={task}",
-                "trainer=cpu",
-                "epochs=1",
-                "batch_size=2",
-                "fold=1",
-                "data.image_size=64",
-                "transforms.horizontal_flip=1",
-                f"data.fold_csv={manifest}",
-                f"paths.output_dir={root}",
-                "extras.print_config=false",
-                "callbacks.model_summary.max_depth=0",
-            ],
-        )
-        pred = compose(
-            config_name="inference",
-            overrides=[
-                f"task={task}",
-                "trainer=cpu",
-                f"input_csv={manifest}",
-                f"cv_dir={root}",
-                f"output_file={tmp_path}/pred.csv",
-            ],
-        )
-    HydraConfig().set_config(cfg)
-    split = build_datasets(cfg.data, 1)
-    image, target = split.train[0]
-    assert image[0, 0, -1].item() == pytest.approx(1)
-    assert split.valid[0][0][0, 0, 0].item() == pytest.approx(1)
-    if task == "segmentation":
-        assert target[0, -1] == 1 and target[0, 0] == 0
-        before = split.fingerprint()
-        Image.new("L", (66, 64)).save(tmp_path / "m2.png")
-        assert split.fingerprint() != before
-    else:
-        assert target["boxes"].tolist() == [[48, 0, 64, 16]]
-        assert split.train[1][1]["boxes"].shape == (0, 4)
-    train(cfg)
-    held = rows(root / "oof.csv")
-    assert [row["sample_id"] for row in held] == ["1", "3"]
-    assert len(inference(pred)) == 4
-    for row in held + rows(tmp_path / "pred.csv"):
-        if task == "segmentation":
-            with Image.open(row["prediction_path"]) as mask:
-                assert mask.size == (64 + int(row["sample_id"]), 64)
-        else:
-            assert len(json.loads(row["pred_boxes"])) == len(json.loads(row["pred_scores"]))
-
-
-def test_spatial_metrics_and_box_contract():
-    from source.dataset.detection_dataset import boxes
-    from source.engine.metrics import SegmentationMetrics, coco_scores
-
-    truth = {"boxes": [[0, 0, 8, 9]], "labels": [1]}
-    scores = coco_scores([({**truth, "scores": [1.0]}, truth)])
-    assert scores == pytest.approx({"map": 1.0, "map50": 1.0})
-    with pytest.raises(ValueError, match="out-of-bounds"):
-        boxes({"boxes": "[[0,0,8,9]]", "labels": "[1]"}, (8, 8), 2)
-    meter = SegmentationMetrics("cpu")
-    y = torch.tensor([[[0, 1], [1, 1]]])
-    meter.update(torch.tensor(0.0), torch.nn.functional.one_hot(y, 2).movedim(-1, 1), y)
-    assert meter.compute() == {"loss": 0.0, "dice": 1.0, "iou": 1.0}

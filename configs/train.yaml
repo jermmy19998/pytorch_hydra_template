@@ -1,4 +1,4 @@
-# Select a task below or pass task=... at the command line.
+# Classification: select presets, then edit the settings below.
 defaults:
 - _self_
 - runtime: default
@@ -8,14 +8,12 @@ defaults:
 - scheduler: plateau
 - loss: cross_entropy
 - metric: accuracy
-- task: classification
 - callbacks: default
 - logger: null
 - trainer: default
 - paths: default
 - extras: default
 - hydra: default
-- help@hydra.help: train
 - experiment: null
 - hparams_search: null
 - optional local: default
@@ -31,16 +29,14 @@ oof: true
 seed: 42
 lr: 0.001
 epochs: 10
-batch_size: ${preset.batch_size}
+batch_size: 128
 workers: 0
-num_classes: ${preset.classes}
+num_classes: 10
 
 # Augment only the training subset.
 transforms:
-  mean:
-  - 0.1307
-  std:
-  - 0.3081
+  mean: [0.1307]
+  std: [0.3081]
   horizontal_flip: 0.0
   vertical_flip: 0.0
   rgb_mean: null

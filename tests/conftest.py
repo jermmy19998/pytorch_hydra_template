@@ -8,7 +8,7 @@ from hydra import compose, initialize
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig, open_dict
 
-import source.config  # noqa: F401
+import configs  # noqa: F401
 
 
 @pytest.fixture(scope="package")

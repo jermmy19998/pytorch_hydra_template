@@ -29,19 +29,3 @@ class VolumeClassifier(nn.Module):
 
     def forward(self, x):
         return self.layers(x)
-
-
-def lraspp(num_classes):
-    """Torchvision semantic segmentation with an uninitialized MobileNetV3 backbone."""
-    from torchvision.models.segmentation import lraspp_mobilenet_v3_large
-
-    return lraspp_mobilenet_v3_large(weights=None, weights_backbone=None, num_classes=num_classes)
-
-
-def fasterrcnn(num_classes, size):
-    """Resize inside the detector so output coordinates stay in the original image grid."""
-    from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_320_fpn
-
-    return fasterrcnn_mobilenet_v3_large_320_fpn(
-        weights=None, weights_backbone=None, num_classes=num_classes, min_size=size, max_size=size
-    )

@@ -5,7 +5,7 @@ from collections import defaultdict
 import numpy as np
 from more_itertools import roundrobin
 
-from source.folds import identifier
+from source.dataset.io import identifier
 
 
 def pool(values, method, k, weights=None):
@@ -107,24 +107,16 @@ def validate_labels(cfg, data):
     if cfg.aggregation == "none":
         if volume_monitor:
             raise ValueError("Volume metrics require aggregation, e.g. aggregation=mean")
-        if (
-            cfg.task in ("classification", "regression")
-            and data.external
-            and any(
-                str(row.get("volume_target", "")) and not str(row.get("target", ""))
-                for row in data.rows.values()
-            )
+        if data.external and any(
+            str(row.get("volume_target", "")) and not str(row.get("target", ""))
+            for row in data.rows.values()
         ):
             raise ValueError(
                 "Missing target; use aggregation and volume_target for weak supervision"
             )
         return False
 
-    if (
-        cfg.task != "classification"
-        or not data.valid.records
-        or cfg.trainer.get("overfit_batches")
-    ):
+    if not data.valid.records or cfg.trainer.get("overfit_batches"):
         raise ValueError(
             "Volume aggregation requires a complete classification CSV validation fold"
         )

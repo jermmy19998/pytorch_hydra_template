@@ -16,11 +16,11 @@ format: ## Run pre-commit hooks
 	pre-commit run -a
 
 lint: ## Check Python style
-	ruff check source tests scripts
-	ruff format --check source tests scripts
+	ruff check source configs tests
+	ruff format --check source configs tests
 
-docs: ## Update the bilingual training reference from Hydra help
-	$(PYTHON) scripts/sync_help.py
+docs: ## Check the bilingual training reference against the presets
+	$(PYTHON) -m pytest -q tests/test_configs.py::test_training_reference_covers_presets_in_both_readmes
 
 test: ## Run fast tests
 	$(PYTHON) -m pytest -m 'not slow'

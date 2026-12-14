@@ -32,10 +32,9 @@ def resume_signature(cfg, world_size):
     """Compare update semantics before restoring optimizer or random streams."""
     from omegaconf import OmegaConf
 
-    from source.config import resolved_fields
+    from configs import resolved_fields
 
     keys = (
-        "task",
         "aggregation",
         "top_k",
         "seed",
@@ -50,6 +49,7 @@ def resume_signature(cfg, world_size):
         "metric",
     )
     settings = resolved_fields(cfg, keys)
+    settings["task"] = "classification"  # Match earlier checkpoint signatures.
     settings["world_size"] = world_size
     settings["data"] = {k: cfg.data.get(k) for k in ("batch_size", "seed")}
     settings["transforms"] = OmegaConf.to_container(cfg.data.transforms, resolve=True)

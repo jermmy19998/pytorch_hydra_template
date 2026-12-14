@@ -23,7 +23,7 @@ def normalization(config, *, rgb=False):
 
 def _config(config):
     if config is None:
-        from source.config import TRANSFORMS
+        from configs import TRANSFORMS
 
         return TRANSFORMS
     return config
@@ -34,7 +34,7 @@ def mnist_transforms(config=None):
 
 
 def train_transform(config=None):
-    """Augment preprocessed images and their masks or boxes together."""
+    """Augment training images."""
     config = _config(config)
     ops = []
     for name, op in [
@@ -58,22 +58,7 @@ def validate_input(data):
     kind, size = data.input_type, data.image_size
     if kind not in ("2d", "2.5d", "3d", "rgb"):
         raise ValueError("Expected 2d, rgb, 2.5d or 3d")
-    if data.task in ("segmentation", "detection"):
-        if (
-            kind != "rgb"
-            or type(size) is not int
-            or size < 64
-            or type(data.num_classes) is not int
-            or not 2 <= data.num_classes <= 65536
-        ):
-            raise ValueError(
-                "Spatial tasks require RGB, image_size >= 64 and 2 to 65536 classes including background"
-            )
-        if data.task == "detection" and any(
-            data.transforms[k] is not None for k in ("rgb_mean", "rgb_std")
-        ):
-            raise ValueError("Faster R-CNN normalizes RGB internally; do not normalize twice")
-    elif (
+    if (
         size is not None
         and not (type(size) is int and size > 0)
         and not (

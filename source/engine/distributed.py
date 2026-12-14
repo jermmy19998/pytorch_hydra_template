@@ -13,7 +13,7 @@ from omegaconf import OmegaConf
 from torch import distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
-from source.folds import fold_overrides
+from source.dataset.io import fold_id
 
 _TIMEOUT = timedelta(minutes=10)
 _session = ContextVar("torchrun_session", default=None)
@@ -81,6 +81,23 @@ def _run_job(cfg, store, rank, size, job, execute):
         dist.destroy_process_group()
 
 
+def fold_overrides(args):
+    """Expand fold shorthand before Hydra interprets commas as a sweep."""
+    selectors = [a for a in args if a.startswith(("fold=", "data.folds="))]
+    if not selectors:
+        return args
+    if len(selectors) != 1 or selectors[0].startswith("data."):
+        raise ValueError("Use fold=... once, not data.folds")
+    arg = selectors[0]
+    value = arg.split("=", 1)[1]
+    if value != "all":
+        parts = value.split(",")
+        if any(not item or item.strip() != item for item in parts):
+            raise ValueError("Use fold=2, fold=0,3 or fold=all")
+        value = json.dumps([fold_id(item) for item in parts], separators=(",", ":"))
+    return [f"fold={value}" if item == arg else item for item in args]
+
+
 def distributed_cli(main, *, worker):
     """Keep Hydra output, logging, experiment selection and Optuna on rank zero."""
 
@@ -136,10 +153,10 @@ def launch(cfg, execute):
         raise ValueError("Use python, not torchrun, for parallel=true")
     store, size, jobs = session
     # Omit logger settings and Hydra internals. Workers use rank zero's resolved paths.
-    from source.config import resolved_fields
+    from configs import resolved_fields
 
     components = ("optimizer", "scheduler", "loss", "metric", "model", "data", "trainer")
-    split = ("callbacks", "paths", "fold", "parallel", "task", "aggregation", "top_k")
+    split = ("callbacks", "paths", "fold", "parallel", "aggregation", "top_k")
     averaging = ("ema", "ema_decay", "swa", "swa_start")
     execution = ("strict_resume", "output_policy", "oof", "seed", "ckpt_path")
     payload = json.dumps(resolved_fields(cfg, components + split + averaging + execution))

@@ -35,9 +35,7 @@ def _loader(dataset, data, batch_size, rank, world_size, *, train=False):
         )
     # BatchNorm1d cannot train on a singleton tail. Never drop validation samples.
     local_count = len(sampler) if sampler is not None else len(dataset)
-    drop_tail = (
-        train and dataset.drop_singleton and local_count > 1 and local_count % batch_size == 1
-    )
+    drop_tail = train and local_count > 1 and local_count % batch_size == 1
     # Keep sampler order shared across ranks but worker streams independent.
     stream = 0 if train else 1
     base = ((seed or 0) + (rank * 3 + stream) * 1_000_003) % 2**64
@@ -51,7 +49,6 @@ def _loader(dataset, data, batch_size, rank, world_size, *, train=False):
         worker_init_fn=seed_worker if seed is not None else None,
         num_workers=data.num_workers,
         pin_memory=data.pin_memory,
-        collate_fn=dataset.collate_fn,
     )
 
     if seed is not None:
@@ -68,7 +65,6 @@ def build_loaders(data, split, *, rank=0, world_size=1, overfit=False):
         fixed = DataLoader(
             split.train,
             batch_size=batch_size,
-            collate_fn=split.train.collate_fn,
             sampler=range(rank, len(split.train), world_size),
         )
         return fixed, fixed
@@ -84,7 +80,6 @@ def oof_loader(data, split, batch_size):
         batch_size=batch_size,
         num_workers=data.num_workers,
         pin_memory=data.pin_memory,
-        collate_fn=split.valid.collate_fn,
     )
 
 

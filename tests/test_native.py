@@ -330,19 +330,18 @@ def test_accumulation_matches_sample_weighted_updates():
 
     from source.engine import train_one_epoch
 
-    model = torch.nn.Linear(2, 1)
+    model = torch.nn.Linear(2, 2)
     reference = deepcopy(model)
-    x, y = torch.randn(6, 2), torch.randn(6)
+    x, y = torch.randn(6, 2), torch.randint(2, (6,))
     updates = []
     for net, pieces, accumulation in ((model, [3, 1, 2], 2), (reference, [4, 2], 1)):
         batches = list(zip(x.split(pieces), y.split(pieces), strict=True))
         train_one_epoch(
             net,
             batches,
-            torch.nn.MSELoss(),
+            torch.nn.CrossEntropyLoss(),
             torch.optim.SGD(net.parameters(), lr=0.1),
             "cpu",
-            task="regression",
             accumulate_grad_batches=accumulation,
             on_update=lambda: updates.append(1),
         )
@@ -352,11 +351,10 @@ def test_accumulation_matches_sample_weighted_updates():
     with pytest.raises(FloatingPointError):
         train_one_epoch(
             model,
-            [(x, y * float("nan"))],
-            torch.nn.MSELoss(),
+            [(x * float("nan"), y)],
+            torch.nn.CrossEntropyLoss(),
             torch.optim.SGD(model.parameters(), lr=0.1),
             "cpu",
-            task="regression",
         )
 
 
@@ -444,7 +442,7 @@ def test_timm_warmup_per_update():
     from source.engine.scheduler import build_scheduler
 
     optimizer = torch.optim.SGD(torch.nn.Linear(2, 1).parameters(), lr=0.1)
-    from source.config import PRESETS
+    from configs import PRESETS
 
     config = OmegaConf.create(PRESETS["groups"]["scheduler"]["cosine"])
     config.update(T_max=3, warmup_epochs=1, warmup_lr=0.01, interval="step")
@@ -500,16 +498,6 @@ def test_seed_matches_original_streams(seed):
     assert torch.equal(torch.rand(4), expected)
 
 
-def test_detection_empty_predictions_and_targets():
-    from source.engine.metrics import coco_scores
-
-    empty = {"boxes": [], "labels": [], "scores": []}
-    truth = {"boxes": [[1, 1, 5, 5]], "labels": [1]}
-    assert coco_scores([(empty, truth)]) == {"map": 0.0, "map50": 0.0}
-    with pytest.raises(ValueError, match="annotated object"):
-        coco_scores([(empty, {"boxes": [], "labels": []})])
-
-
 def test_volume_metrics_with_missing_classes():
     import math
 
@@ -519,22 +507,11 @@ def test_volume_metrics_with_missing_classes():
     assert scores == pytest.approx({"volume_acc": 0.0, "volume_loss": -math.log(1e-15)})
 
 
-def test_coco_recall_threshold_matches_official_evaluator():
-    from source.engine.metrics import coco_scores
-
-    truth = {"boxes": [[0, 0, 5, 5]], "labels": [1]}
-    hit = {**truth, "scores": [1.0]}
-    miss = {"boxes": [], "labels": [], "scores": []}
-    scores = coco_scores([(hit, truth)] * 3 + [(miss, truth)] * 2)
-    # Three hits out of five include the 0.60 bin on the official 101-point grid.
-    assert scores == pytest.approx({"map": 61 / 101, "map50": 61 / 101})
-
-
 def test_custom_task_four_edit_points(cfg_train, tmp_path, monkeypatch):
     from PIL import Image
 
-    from source.dataset.classification_dataset import ClassificationDataset
-    from source.engine import classification_engine, loss, metrics
+    from source.dataset.dataset import FoldDataset
+    from source.engine import engine, loss, metrics
 
     # A new label schema, criterion, metric and model output without a task registry.
     manifest = tmp_path / "samples.csv"
@@ -553,12 +530,10 @@ def test_custom_task_four_edit_points(cfg_train, tmp_path, monkeypatch):
             result = super().compute(sync_dist=sync_dist)
             return {"loss": result["loss"], "error_rate": 1 - result["acc"]}
 
-    monkeypatch.setattr(
-        ClassificationDataset, "target", lambda self, row: int(row["grade"] == "high")
-    )
+    monkeypatch.setattr(FoldDataset, "target", lambda self, row: int(row["grade"] == "high"))
     monkeypatch.setattr(loss, "build_loss", lambda *_: torch.nn.MultiMarginLoss())
     monkeypatch.setattr(metrics, "build_meter", lambda *_: ErrorRate)
-    monkeypatch.setattr(classification_engine, "model_output", lambda model, x: model(x)[:, :2])
+    monkeypatch.setattr(engine, "model_output", lambda model, x: model(x)[:, :2])
     scores, objects = train(cfg_train)
     assert isinstance(objects["criterion"], torch.nn.MultiMarginLoss)
     assert {"train/error_rate", "val/error_rate", "oof/error_rate"} <= scores.keys()

@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 import torch
 from omegaconf import OmegaConf
 
-from source.config import resolved_job
+from configs import resolved_job
 from source.utils.console import job_log_handler
 
 assigned_gpu = None

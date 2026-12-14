@@ -14,8 +14,8 @@ else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
 
-from source.config import CONFIG_DIR
-from source.folds import check_groups, read_rows, write_rows
+from configs import CONFIG_DIR
+from source.dataset.io import check_groups, read_rows, write_rows
 
 
 def generate(rows, n, seed, strategy):

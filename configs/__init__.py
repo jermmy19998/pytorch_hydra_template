@@ -2,20 +2,20 @@
 
 from pathlib import Path
 
-import yaml
 from hydra.core.config_store import ConfigStore
 from omegaconf import OmegaConf
 
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+CONFIG_DIR = Path(__file__).resolve().parent
 
 
 def _load(name):
-    return yaml.safe_load((CONFIG_DIR / name).read_text(encoding="utf-8"))
+    return OmegaConf.to_container(OmegaConf.load(CONFIG_DIR / name))
 
 
 PRESETS = _load("base.yaml")
+PRESETS["groups"].update(_load("advanced.yaml"))
 TRANSFORMS = _load("train.yaml")["transforms"]
-GLOBAL_GROUPS = {"experiment", "task", "debug", "hparams_search", "runtime"}
+GLOBAL_GROUPS = {"experiment", "debug", "hparams_search", "runtime"}
 
 
 def register():
@@ -50,11 +50,3 @@ def resolved_fields(cfg, keys):
                 else value
             )
     return result
-
-
-def get_metric_value(metric_dict, metric_name):
-    if not metric_name:
-        return None
-    if metric_name not in metric_dict:
-        raise KeyError(f"Metric value not found: {metric_name}. Check optimized_metric.")
-    return metric_dict[metric_name].item()

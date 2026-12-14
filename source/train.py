@@ -18,8 +18,8 @@ if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
     rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
+from configs import CONFIG_DIR
 from source import engine
-from source.config import CONFIG_DIR, get_metric_value
 from source.dataset.dataloader import (
     batch_count,
     batch_limit,
@@ -28,9 +28,10 @@ from source.dataset.dataloader import (
     oof_loader,
     set_loader_epoch,
 )
-from source.dataset.dataset import build_datasets
+from source.dataset.dataset import build_datasets, selected_folds
+from source.dataset.io import training_rows
 from source.engine import loss
-from source.engine import metrics as task_metrics
+from source.engine import metrics as classification_metrics
 from source.engine.aggregation import validate_labels, validation_volumes, volume_metrics
 from source.engine.callbacks import (
     EarlyStopping,
@@ -50,7 +51,6 @@ from source.engine.distributed import build_device, distributed_cli, launch, wor
 from source.engine.engine import validate_accumulation
 from source.engine.optimizer import build_average, build_optimizer, update_swa
 from source.engine.scheduler import build_scheduler, step_scheduler
-from source.folds import freeze_manifest, selected_folds, training_rows
 from source.oof import aggregate_folds, save_oof
 from source.utils import parallel
 from source.utils.console import extras
@@ -62,7 +62,7 @@ from source.utils.logging import (
     task_wrapper,
 )
 from source.utils.runtime import amp_dtype_for, build_components, find_callback, training_flags
-from source.utils.snapshot import save_snapshot
+from source.utils.snapshot import freeze_manifest, save_snapshot
 
 log = logging.getLogger(__name__)
 
@@ -74,8 +74,7 @@ def train(cfg: DictConfig):
         raise ValueError("Use inference.py for prediction; train and test switches were removed")
     if type(cfg.oof) is not bool:
         raise ValueError("oof must be true or false")
-    if cfg.data.task != cfg.task:
-        raise ValueError("data.task must match task")
+
     rows = training_rows(cfg.data)
     folds = selected_folds(cfg, rows)
     devices = parallel.fold_devices(cfg, folds) if cfg.parallel else []
@@ -131,8 +130,8 @@ def train_split(cfg: DictConfig, rows=None):
         data = build_datasets(cfg.data, cfg.fold, rows)
         model.to(device)
         evaluation_model = model
-        criterion = loss.build_loss(cfg.loss, device, cfg.task)
-        meter = task_metrics.build_meter(cfg.metric.meter, cfg.task)
+        criterion = loss.build_loss(cfg.loss, device)
+        meter = classification_metrics.build_meter(cfg.metric.meter)
         progress = find_callback(callbacks, RichProgressBar) if primary else None
         if progress:
             stack.enter_context(progress.display(cfg.fold, cfg.get("parallel", False)))
@@ -262,7 +261,6 @@ def train_split(cfg: DictConfig, rows=None):
                 device,
                 amp_dtype=dtype,
                 meter=meter,
-                task=cfg.task,
                 return_predictions=grouped,
             )
             if grouped:
@@ -332,7 +330,6 @@ def train_split(cfg: DictConfig, rows=None):
                 scaler=scaler,
                 amp_dtype=dtype,
                 meter=meter,
-                task=cfg.task,
                 check_finite=options.check_finite,
                 accumulate_grad_batches=accumulation,
                 on_update=after_update,
@@ -380,7 +377,6 @@ def train_split(cfg: DictConfig, rows=None):
                 criterion=criterion,
                 meter=meter,
                 amp_dtype=dtype,
-                task=cfg.task,
                 fold=cfg.fold,
                 aggregation=cfg.aggregation,
                 top_k=cfg.top_k,
@@ -431,7 +427,8 @@ def main(cfg: DictConfig) -> float | None:
                 )
     extras(cfg)
     metrics, _ = launch(cfg, train)
-    return get_metric_value(metrics, cfg.get("optimized_metric"))
+    metric = cfg.get("optimized_metric")
+    return metrics[metric].item() if metric else None
 
 
 if __name__ == "__main__":

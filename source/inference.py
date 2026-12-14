@@ -1,4 +1,4 @@
-"""Single-checkpoint and ensemble inference for all supported tasks."""
+"""Single-checkpoint and ensemble inference for classification."""
 
 import csv
 import json
@@ -22,15 +22,15 @@ else:
 
 from hydra.utils import call as initialize
 
+from configs import CONFIG_DIR
 from source import engine
-from source.config import CONFIG_DIR
-from source.dataset.dataset import dataset_class
+from source.dataset.dataset import FoldDataset
+from source.dataset.io import check_groups, digest, fold_id, read_rows
 from source.dataset.transforms import mnist_transforms
 from source.engine.aggregation import aggregate
 from source.engine.checkpoint import load_weights
 from source.engine.distributed import build_device
-from source.folds import check_groups, digest, fold_id, read_rows
-from source.oof import write_predictions, write_spatial, write_volumes
+from source.oof import write_predictions, write_volumes
 from source.utils.runtime import amp_dtype_for
 
 log = logging.getLogger(__name__)
@@ -58,37 +58,18 @@ class InferenceImages(Dataset):
 
 
 @torch.inference_mode()
-def ensemble(model, loader, paths, device, amp_dtype=None, task="classification"):
+def ensemble(model, loader, paths, device, amp_dtype=None):
     """Keep only one network on the device and accumulate probabilities on CPU."""
     total = None
     model.eval()
     for path in paths:
         load_weights(model, path)
-        probs = engine.predict_one_epoch(model, loader, device, amp_dtype=amp_dtype, task=task)
-        if task == "detection":
-            total = (
-                probs
-                if total is None
-                else [merge_boxes(a, b) for a, b in zip(total, probs, strict=True)]
-            )
-        elif total is None:
+        probs = engine.predict_one_epoch(model, loader, device, amp_dtype=amp_dtype)
+        if total is None:
             total = probs
         else:
             total.add_(probs)
-    if task == "detection":
-        return [suppress_boxes(pred) for pred in total] if len(paths) > 1 else total
     return total.div_(len(paths))
-
-
-def merge_boxes(a, b):
-    return {k: torch.cat([a[k], b[k]]) for k in ("boxes", "scores", "labels")}
-
-
-def suppress_boxes(pred):
-    from torchvision.ops import batched_nms
-
-    keep = batched_nms(pred["boxes"].float(), pred["scores"].float(), pred["labels"], 0.5)[:100]
-    return {k: v[keep] for k, v in pred.items()}
 
 
 def _checkpoint_index(root):
@@ -160,19 +141,13 @@ def inference(cfg: DictConfig):
     settings = {}
     if cfg.get("cv_dir") and (Path(cfg.cv_dir) / "evaluation.json").is_file():
         settings = json.loads((Path(cfg.cv_dir) / "evaluation.json").read_text())
-    task = cfg.get("task", "classification")
-    spatial = task in ("segmentation", "detection")
-    if settings.get("task", task) != task:
-        raise ValueError("Use the same task as the selected run")
+    if settings.get("task", "classification") != "classification":
+        raise ValueError("Expected a classification run")
     input_csv = cfg.get("input_csv")
-    if spatial and not input_csv:
-        raise ValueError("Spatial tasks require input_csv with one filepath per image")
     transforms = settings.get("transforms", cfg.get("transforms"))
     method = cfg.get("aggregation", "auto")
     if method == "auto":
         method = settings.get("aggregation", "none")
-    if method != "none" and task != "classification":
-        raise ValueError("Volume probability pooling requires classification")
     if settings.get("input_type", "2d") != "2d" and not input_csv:
         raise ValueError("Provide input_csv to preserve the training input type")
     if method != "none" and not input_csv:
@@ -186,7 +161,7 @@ def inference(cfg: DictConfig):
         cfg.data.input_type = settings.get("input_type", cfg.data.input_type)
         cfg.data.image_size = settings.get("image_size", cfg.data.image_size)
         cfg.data.transforms = transforms
-        dataset = dataset_class(task)(rows, cfg.data, predict=True)
+        dataset = FoldDataset(rows, cfg.data, predict=True)
         ids = list(rows)
     elif cfg.input_dir is not None:
         dataset = InferenceImages(cfg.input_dir, transforms)
@@ -201,22 +176,18 @@ def inference(cfg: DictConfig):
         batch_size=cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
-        collate_fn=getattr(dataset, "predict_collate", None),
     )
     device = build_device(cfg.trainer)
     model = initialize(cfg.model).to(device)
     dtype = amp_dtype_for(device, cfg.trainer.get("precision", 32))
-    probabilities = ensemble(model, loader, paths, device, dtype, task)
+    probabilities = ensemble(model, loader, paths, device, dtype)
     if method != "none":
         k = cfg.get("top_k") if cfg.get("top_k") is not None else settings.get("top_k", 5)
         volumes = aggregate(rows.values(), probabilities.tolist(), method, k, labeled=False)
         output = Path(cfg.output_file)
         output.parent.mkdir(parents=True, exist_ok=True)
         write_volumes(output.with_name(output.stem + "_volume.csv"), volumes)
-    if spatial:
-        write_spatial(cfg.output_file, rows.values(), probabilities, task)
-    else:
-        write_predictions(cfg.output_file, ids, probabilities)
+    write_predictions(cfg.output_file, ids, probabilities)
     log.info(
         "Wrote %d predictions from %d checkpoint(s) to %s", len(ids), len(paths), cfg.output_file
     )

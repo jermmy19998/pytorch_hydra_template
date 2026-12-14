@@ -11,6 +11,7 @@ def test_train_config(cfg_train: DictConfig) -> None:
     assert cfg_train
     assert cfg_train.data
     assert cfg_train.model
+    assert "task" not in cfg_train and "task" not in cfg_train.data
     assert cfg_train.trainer
     assert "oof" in cfg_train and "test" not in cfg_train
 
@@ -26,7 +27,7 @@ def test_package_targets():
     """Resolve every local Hydra target, including optional SDK adapters, without starting them."""
     from importlib import import_module
 
-    from source.config import CONFIG_DIR, PRESETS
+    from configs import CONFIG_DIR, PRESETS
 
     def targets(node):
         if isinstance(node, dict):
@@ -38,7 +39,11 @@ def test_package_targets():
             for value in node:
                 yield from targets(value)
 
-    assert {p.name for p in CONFIG_DIR.glob("*.yaml")} == {"base.yaml", "train.yaml"}
+    assert {p.name for p in CONFIG_DIR.glob("*.yaml")} == {
+        "base.yaml",
+        "train.yaml",
+        "advanced.yaml",
+    }
     for target in targets(PRESETS):
         if target.startswith("source."):
             module, _, name = target.rpartition(".")
@@ -58,8 +63,9 @@ def test_logger_shorthand(monkeypatch):
     assert entry() == ["-m", "logger=csv,swanlab"]
 
 
-def test_train_help_covers_presets_and_matches_readmes():
-    """Keep the CLI reference in sync with shipped config keys and both READMEs."""
+def test_training_reference_covers_presets_in_both_readmes():
+    """Check the documented fields without storing documentation in Hydra presets."""
+    import re
     from pathlib import Path
 
     import yaml
@@ -68,8 +74,15 @@ def test_train_help_covers_presets_and_matches_readmes():
     configs = root / "configs"
     train = yaml.safe_load((configs / "train.yaml").read_text(encoding="utf-8"))
     groups = yaml.safe_load((configs / "base.yaml").read_text(encoding="utf-8"))["groups"]
-    help_text = groups["help"]["train"]["template"]
-    presets = help_text.split("[Run and folds]")[0]
+    groups.update(yaml.safe_load((configs / "advanced.yaml").read_text(encoding="utf-8")))
+    assert "help" not in groups and "task" not in groups
+    references = [
+        re.findall(r"```text\n(.*?)\n```", (root / name).read_text(encoding="utf-8"), re.DOTALL)
+        for name in ("README.md", "README.zh-CN.md")
+    ]
+    assert references[0] == references[1]
+    help_text = "\n".join(references[0])
+    presets = next(section for section in references[0] if "mnist (default)" in section)
 
     def check_fields(node, prefix):
         for key, value in node.items():
@@ -83,27 +96,21 @@ def test_train_help_covers_presets_and_matches_readmes():
 
     check_fields(train, "")
     for group, options in groups.items():
-        if group in {"hydra", "help"}:
+        if group == "hydra":
             continue
         prefix = (
-            ""
-            if group in {"runtime", "task", "debug", "experiment", "hparams_search"}
-            else group + "."
+            "" if group in {"runtime", "debug", "experiment", "hparams_search"} else group + "."
         )
         for name, config in options.items():
             assert name in presets
             check_fields(config, prefix)
-    for name in ("README.md", "README.zh-CN.md"):
-        readme = (root / name).read_text(encoding="utf-8")
-        for section in help_text.split("\n[")[1:]:
-            assert section.split("]\n", 1)[1].rstrip() in readme
 
 
 def test_generate_folds_from_config(tmp_path):
     import pytest
     from hydra.errors import ConfigCompositionException
 
-    from source.folds import read_rows
+    from source.dataset.io import read_rows
     from source.gen_fold import main
 
     source = tmp_path / "samples.csv"

@@ -1,25 +1,24 @@
-"""CSV-aligned out-of-fold predictions for all tasks."""
+"""CSV-aligned out-of-fold predictions for classification."""
 
 import csv
 import json
 import logging
 import os
 from collections import Counter
-from functools import partial
 from pathlib import Path
 from statistics import fmean, pstdev
 
 import torch
 
 from source import engine
-from source.engine.aggregation import validation_volumes, volume_metrics
-from source.folds import (
+from source.dataset.io import (
     fold_id,
     identifier,
     read_rows,
     sort_key,
     write_table,
 )
+from source.engine.aggregation import validation_volumes, volume_metrics
 
 log = logging.getLogger(__name__)
 
@@ -27,8 +26,11 @@ log = logging.getLogger(__name__)
 def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    regression = probabilities.ndim == 1
-    if probabilities.ndim not in (1, 2) or not torch.isfinite(probabilities).all():
+    if (
+        probabilities.ndim != 2
+        or probabilities.size(1) < 2
+        or not torch.isfinite(probabilities).all()
+    ):
         raise ValueError("Expected finite predictions")
     if len(ids) != len(probabilities) or (targets is not None and len(targets) != len(ids)):
         raise ValueError("Sample IDs, probabilities and targets must have equal lengths")
@@ -36,16 +38,11 @@ def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
     if targets is not None:
         columns.extend(["fold", "target"])
     columns.append("prediction")
-    if not regression:
-        columns.extend(f"prob_{i}" for i in range(probabilities.size(1)))
+    columns.extend(f"prob_{i}" for i in range(probabilities.size(1)))
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(columns)
         for i, probs in enumerate(probabilities.tolist()):
-            if regression:
-                meta = [fold, float(targets[i])] if targets is not None else []
-                writer.writerow([ids[i], *meta, probs])
-                continue
             meta = (
                 [fold, int(targets[i]) if str(targets[i]) else ""] if targets is not None else []
             )
@@ -72,41 +69,22 @@ def save_oof(
     amp_dtype,
     fold,
     path,
-    task="classification",
     aggregation="none",
     top_k=5,
 ):
     """Use the validation loop on the entire held-out fold in original subset order."""
     path = Path(path)
-    validate = partial(
-        engine.valid_one_epoch,
+    scores, predictions, targets = engine.valid_one_epoch(
         model,
         loader,
         criterion,
         device,
         meter=meter,
         amp_dtype=amp_dtype,
-        task=task,
+        return_predictions=True,
         sync_dist=False,
     )
     records = loader.dataset.records
-    if task == "segmentation":
-        rows = []
-
-        def save_masks(logits):
-            for mask in logits.argmax(1).cpu():
-                i = len(rows)
-                rows.append(mask_row(path, records[i], mask, i, fold, logits.shape[1]))
-
-        scores = validate(on_outputs=save_masks)
-        if len(rows) != len(records):
-            raise ValueError("Incomplete segmentation OOF")
-        write_table(path, rows)
-        return scores
-    scores, predictions, targets = validate(return_predictions=True)
-    if task == "detection":
-        write_spatial(path, records, predictions, task, fold=fold)
-        return scores
     ids = [r["sample_id"] for r in records]
     if aggregation != "none":
         volumes = validation_volumes(records, predictions, aggregation, top_k)
@@ -156,23 +134,11 @@ def merge_oof(
         if not count or count != expected:
             raise ValueError(f"Incomplete OOF fold {fold}: expected {expected}, got {count}")
         checkpoint = (checkpoints or {}).get(fold)
-        if fold_metrics is None and "target" not in columns:
-            raise ValueError("Spatial OOF merging requires the original fold metrics")
+        if not {"target", "prediction", "prob_0"}.issubset(columns):
+            raise ValueError("Expected classification OOF columns")
         if fold_metrics is None and any(r["target"] == "" for r in rows.values()):
             raise ValueError("Volume-only OOF requires volume metrics, not slice accuracy")
-        if fold_metrics is None and "prob_0" not in columns:
-            errors = [
-                float(row["prediction"]) - float(row["target"])
-                for row in rows.values()
-                if fold_id(row["fold"]) == fold
-            ]
-            values = {
-                "mae": fmean(abs(err) for err in errors),
-                "rmse": fmean(err**2 for err in errors) ** 0.5,
-            }
-            if monitor == "val/acc":
-                monitor = "val/mae"
-        elif fold_metrics is None:
+        if fold_metrics is None:
             # Standalone merges have no validation metrics, only the exported predictions.
             correct = sum(
                 row["prediction"] == row["target"]
@@ -221,11 +187,6 @@ def summarize_folds(scores, pool_size, root, monitor):
         summary["oof_loss"] = (
             sum(s["oof/loss"] * s["samples"] for s in scores) / summary["samples"]
         )
-    for key in ("mae", "rmse"):
-        if f"oof/{key}" in scores[0]:
-            power = 2 if key == "rmse" else 1
-            pooled = sum(s[f"oof/{key}"] ** power * s["samples"] for s in scores)
-            summary[f"oof_{key}"] = (pooled / summary["samples"]) ** (1 / power)
     fields = list(dict.fromkeys(k for row in scores for k in row))
     write_table(root / "cv_results.csv", scores, fields)
     (root / "cv_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -284,46 +245,8 @@ def aggregate_folds(results, files, root, monitor, manifest, aggregation="none",
         )
         aggregated["cv/mean"] = torch.tensor(summary["mean_score"])
         aggregated["cv/std"] = torch.tensor(summary["std_score"])
-        for key in ("mae", "rmse", "accuracy", "loss"):
+        for key in ("accuracy", "loss"):
             if f"oof_{key}" in summary:
                 metric = "acc" if key == "accuracy" else key
                 aggregated[f"oof/{metric}"] = torch.tensor(summary[f"oof_{key}"])
     return aggregated
-
-
-def mask_row(path, record, mask, index, fold, classes):
-    import numpy as np
-    from PIL import Image
-
-    masks = path.with_name(path.stem + "_masks")
-    masks.mkdir(exist_ok=True, parents=True)
-    with Image.open(record["filepath"]) as image:
-        size = image.size
-    target = masks / f"{index:08d}.png"
-    array = mask.numpy().astype(np.uint8 if classes <= 256 else np.uint16)
-    Image.fromarray(array).resize(size, Image.Resampling.NEAREST).save(target)
-    keys = ("sample_id", "filepath", "volume_id", "slice_id", "group_id")
-    row = {key: record[key] for key in keys if key in record}
-    if fold is not None:
-        row.update(fold=fold, mask_path=record["mask_path"])
-    row["prediction_path"] = str(target.resolve())
-    return row
-
-
-def write_spatial(path, records, predictions, task, *, fold=None):
-    """Keep one row per image, including negative images without detections."""
-    path = Path(path)
-    rows = []
-    for index, (record, prediction) in enumerate(zip(records, predictions, strict=True)):
-        if task == "segmentation":
-            rows.append(
-                mask_row(path, record, prediction.argmax(0), index, fold, prediction.shape[0])
-            )
-            continue
-        row = {"sample_id": record["sample_id"], "filepath": record["filepath"]}
-        if fold is not None:
-            row.update(fold=fold, boxes=record["boxes"], labels=record["labels"])
-        for key in ("boxes", "labels", "scores"):
-            row["pred_" + key] = json.dumps(prediction[key].tolist(), allow_nan=False)
-        rows.append(row)
-    write_table(path, rows)

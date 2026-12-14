@@ -84,7 +84,7 @@ def main():
         help="ONNX input dimensions without batch",
     )
     args = parser.parse_args()
-    from source.config import PRESETS
+    from configs import PRESETS
 
     cfg = (
         OmegaConf.load(args.config)

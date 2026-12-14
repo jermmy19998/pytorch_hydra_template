@@ -1,7 +1,6 @@
 """Load held-out predictions into a temporary local FiftyOne dataset."""
 
 import json
-import math
 import os
 from pathlib import Path
 
@@ -13,16 +12,33 @@ if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
 else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
-from source.analysis import classification, detection, regression, segmentation
-from source.config import CONFIG_DIR
-from source.folds import check_groups, digest, fold_id, read_rows
+from configs import CONFIG_DIR
+from source.dataset.io import check_groups, digest, fold_id, read_rows, stacks
 
-TASKS = {
-    "classification": classification,
-    "regression": regression,
-    "segmentation": segmentation,
-    "detection": detection,
-}
+
+def volume_rows(root, rows):
+    predictions = read_rows(root / "oof_volume.csv", {"sample_id": "volume_id"})
+    images = {
+        str(key): dict(
+            slices[len(slices) // 2],
+            target=slices[0].get("volume_target") or slices[0].get("target"),
+        )
+        for key, slices in stacks(rows.values()).items()
+    }
+    return images, predictions
+
+
+def labels(fo, row):
+    prediction = row["prediction"]
+    return fo.Classification(label=row["target"]), fo.Classification(
+        label=prediction, confidence=float(row[f"prob_{prediction}"])
+    )
+
+
+def error_view(dataset):
+    from fiftyone import ViewField as F
+
+    return dataset.match(~F("oof")).sort_by("prediction.confidence", reverse=True)
 
 
 def load_oof(cfg):
@@ -37,10 +53,10 @@ def load_oof(cfg):
     if digest(rows) != settings["fold_sha256"]:
         raise ValueError("The training fold.csv has changed")
     check_groups(rows)
-    if settings["task"] not in TASKS:
-        raise ValueError("Unsupported review task")
-    if cfg.level == "volume" and settings["task"] == "classification":
-        rows, predictions = classification.volume_rows(root, rows)
+    if settings["task"] != "classification":
+        raise ValueError("Expected a classification run")
+    if cfg.level == "volume":
+        rows, predictions = volume_rows(root, rows)
     elif cfg.level == "sample":
         predictions = read_rows(root / "oof.csv")
     else:
@@ -52,23 +68,19 @@ def load_oof(cfg):
         row = rows.get(str(idx) if cfg.level == "volume" else idx)
         if not row or row["fold"] != pred["fold"]:
             raise ValueError(f"Unknown sample or mismatched fold: {idx}")
-        for field in ("filepath", "mask_path", "boxes", "labels"):
-            if field in pred and pred[field] != row.get(field):
-                raise ValueError(f"Mismatched {field}: {idx}")
-        if "target" in pred:
-            if not pred["target"]:
-                raise ValueError("Missing slice labels; use level=volume")
-            if row.get("target") and not math.isclose(
-                float(pred["target"]), float(row["target"]), rel_tol=1e-6
-            ):
-                raise ValueError(f"Mismatched target: {idx}")
+        if "filepath" in pred and pred["filepath"] != row.get("filepath"):
+            raise ValueError(f"Mismatched filepath: {idx}")
+        if not pred.get("target"):
+            raise ValueError("Missing slice labels; use level=volume")
+        if row.get("target") and int(pred["target"]) != int(row["target"]):
+            raise ValueError(f"Mismatched target: {idx}")
         selected.append({**row, **pred})
     if not selected:
         raise ValueError("No OOF predictions for this fold")
     return settings, selected
 
 
-def samples(fo, rows, task, data_dir):
+def samples(fo, rows, data_dir):
     pool = None
     for row in rows:
         idx = row["sample_id"]
@@ -93,12 +105,12 @@ def samples(fo, rows, task, data_dir):
         for field in ("volume_id", "slice_id", "group_id"):
             if row.get(field):
                 sample[field] = row[field]
-        sample["ground_truth"], sample["prediction"] = task.labels(fo, row)
+        sample["ground_truth"], sample["prediction"] = labels(fo, row)
         yield sample
 
 
 def analyze(cfg):
-    settings, rows = load_oof(cfg)
+    _, rows = load_oof(cfg)
     try:
         import fiftyone as fo
     except ModuleNotFoundError as exc:
@@ -106,16 +118,17 @@ def analyze(cfg):
             raise
         raise RuntimeError("Install with python -m pip install -e '.[fiftyone]'") from exc
 
-    task = TASKS[settings["task"]]
     dataset = fo.Dataset(persistent=False)
     try:
-        dataset.add_samples(samples(fo, rows, task, cfg.paths.data_dir))
-        metrics = task.evaluate(dataset, settings).metrics()
+        dataset.add_samples(samples(fo, rows, cfg.paths.data_dir))
+        metrics = dataset.evaluate_classifications(
+            "prediction", gt_field="ground_truth", eval_key="oof"
+        ).metrics()
         print(metrics)
         mode = getattr(cfg, "mode", "errors")
         if mode not in ("errors", "all"):
             raise ValueError("Use mode=errors or mode=all")
-        view = task.error_view(dataset) if mode == "errors" else dataset.view()
+        view = error_view(dataset) if mode == "errors" else dataset.view()
         print(f"{mode}: {len(view)}/{len(dataset)} samples")
         if not cfg.launch:
             print("First sample IDs:", view.limit(10).values("source_id"))
