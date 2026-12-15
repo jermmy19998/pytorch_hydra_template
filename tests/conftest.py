@@ -18,7 +18,7 @@ def cfg_train_global() -> DictConfig:
     :return: A DictConfig object containing a default Hydra configuration for training.
     """
     with initialize(version_base="1.3", config_path="../configs"):
-        cfg = compose(config_name="train.yaml", return_hydra_config=True, overrides=[])
+        cfg = compose(config_name="train_job", return_hydra_config=True, overrides=[])
 
         # set defaults for all tests
         with open_dict(cfg):
@@ -28,7 +28,6 @@ def cfg_train_global() -> DictConfig:
             cfg.trainer.limit_train_batches = 0.01
             cfg.trainer.limit_val_batches = 0.1
             cfg.trainer.accelerator = "cpu"
-            cfg.trainer.devices = 1
             cfg.data.num_workers = 0
             cfg.data.pin_memory = False
             cfg.extras.print_config = False

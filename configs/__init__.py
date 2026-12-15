@@ -13,17 +13,55 @@ def _load(name):
 
 
 PRESETS = _load("base.yaml")
-PRESETS["groups"].update(_load("advanced.yaml"))
-TRANSFORMS = _load("train.yaml")["transforms"]
-GLOBAL_GROUPS = {"experiment", "debug", "hparams_search", "runtime"}
+TRAIN = _load("train.yaml")
+PRESETS["groups"].update(TRAIN.pop("groups"))
+TRANSFORMS = TRAIN["transforms"]
+
+GLOBAL_GROUPS = {"experiment", "runtime"}
+
+# Keep output naming and logging consistent across entry points.
+STAMP = "${now:%Y%m%d_%H%M%S_%f}"
+PRESETS["runtime"]["run_id"] = (
+    STAMP
+    + "_${oc.select:model.model_name,${hydra:runtime.choices.model}}_${hydra:runtime.choices.metric}"
+    "_seed${seed}_lr${optimizer.lr}_bs${data.batch_size}"
+)
+HYDRA_DEFAULTS = {
+    "defaults": [{"override hydra_logging": "colorlog"}, {"override job_logging": "colorlog"}],
+    "run": {"dir": "${paths.log_dir}/${oc.select:run_id,${task_name}_" + STAMP + "}"},
+    "sweep": {
+        "dir": "${paths.log_dir}/sweep_" + STAMP,
+        "subdir": "${hydra.job.num}_${oc.select:run_id," + STAMP + "}",
+    },
+    "job_logging": {
+        "handlers": {"file": {"filename": "${hydra.runtime.output_dir}/${task_name}.log"}}
+    },
+}
 
 
 def register():
     store = ConfigStore.instance()
-    PRESETS["inference"]["transforms"] = TRANSFORMS
-    for key in ("gen_fold", "inference", "analyze"):
-        store.store(name=key, node=PRESETS[key])
-    for group, options in PRESETS["groups"].items():
+    # Keep unselected presets out of resolved jobs and checkpoints.
+    store.store(name="train_job", node=TRAIN)
+    store.store(group="hydra", name="default", node=HYDRA_DEFAULTS)
+    store.store(group="transforms", name="default", node=TRANSFORMS)
+    for key in ("gen_fold", "export", "analyze"):
+        if key not in PRESETS:
+            continue
+        config = PRESETS[key].copy()
+        if key == "gen_fold":
+            config["seed"] = TRAIN["seed"]
+        if key != "analyze":
+            config["defaults"] = [
+                *config.get("defaults", ["_self_"]),
+                {"override hydra/job_logging": "disabled"},
+            ]
+            config["hydra"] = {"run": {"dir": "."}, "output_subdir": None}
+        store.store(name=key, node=config)
+    groups = {key: {"default": PRESETS[key]} for key in ("data", "runtime", "paths", "extras")}
+    for group, presets in PRESETS["groups"].items():
+        groups.setdefault(group, {}).update(presets)
+    for group, options in groups.items():
         package = "_global_" if group in GLOBAL_GROUPS else None
         for name, config in options.items():
             store.store(group=group, name=name, node=config, package=package)

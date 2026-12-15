@@ -1,4 +1,4 @@
-"""Validation decisions and rank-zero reporting for the native training loop."""
+"""Validation decisions and reporting for the native training loop."""
 
 import json
 import logging
@@ -7,6 +7,7 @@ import shutil
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -15,7 +16,9 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, T
 from rich.table import Table
 from rich.text import Text
 
+from source.engine.checkpoint import atomic_output, local_rng
 from source.utils.console import print_report
+from source.utils.logging import record_metrics
 
 log = logging.getLogger(__name__)
 
@@ -63,20 +66,16 @@ class EarlyStopping:
 
 
 def _link_checkpoint(source, dest):
-    """Publish an independent name without serializing the same state twice."""
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.unlink(missing_ok=True)
-    try:
-        tmp.hardlink_to(source)
-    except OSError:
-        shutil.copyfile(source, tmp)
-    tmp.replace(dest)
+    with atomic_output(dest) as tmp:
+        try:
+            tmp.hardlink_to(source)
+        except OSError:
+            shutil.copyfile(source, tmp)
 
 
 def _write_json(path, data):
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with atomic_output(path) as tmp:
+        tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 @dataclass
@@ -93,6 +92,7 @@ class ModelCheckpoint:
     archives: list = field(default_factory=list, init=False)
     improvements: int = field(default=0, init=False)
     auto_insert_metric_name: bool = True
+    objective: str | None = None
     verbose: bool = False
     best_model_path: str = field(default="", init=False)
     scores: dict = field(default_factory=dict, init=False)
@@ -195,7 +195,7 @@ class ModelCheckpoint:
                     "monitor": self.monitor,
                     "mode": self.mode,
                     "score": current.get(self.monitor),
-                    "loss": current.get("val/loss", current.get("loss")),
+                    **({"loss": current[self.objective]} if self.objective in current else {}),
                     "metrics": current,
                 },
             )
@@ -217,6 +217,59 @@ class ModelCheckpoint:
         ):
             Path(removed).unlink(missing_ok=True)
 
+    def save_training(self, events, make_state, accelerator, *, mid_epoch=False):
+        streams = None
+        if accelerator:
+            if not mid_epoch and not self.save_weights_only:
+                from accelerate.utils import gather_object
+
+                streams = gather_object([local_rng(accelerator.device)])
+            if not accelerator.is_main_process:
+                return
+        self.save(
+            epoch=events.epoch,
+            step=events.step,
+            metrics=events.current,
+            validated=events.validated,
+            mid_epoch=mid_epoch,
+            make_state=partial(
+                make_state,
+                streams=streams,
+                epoch=events.epoch,
+                global_step=events.step,
+                best_score=events.best,
+            ),
+        )
+
+    def restore(self, path, state):
+        scores, best = state["checkpoint"]
+
+        def relocated(p):
+            candidate = Path(path).resolve().parent / Path(p).name
+            return str(candidate) if candidate.is_file() else p
+
+        self.scores = {relocated(p): v for p, v in scores.items() if Path(relocated(p)).is_file()}
+        self.best_model_path = (
+            relocated(best) if best and self.save_top_k and Path(relocated(best)).is_file() else ""
+        )
+        if not self.best_model_path:
+            self.scores.clear()
+        elif scores and max(self.scores.values(), default=None) != max(scores.values()):
+            # The canonical best may have been copied without its ranked alias.
+            self.scores[self.best_model_path] = max(scores.values())
+        self.archives = [
+            relocated(p) for p in state.get("archives", []) if Path(relocated(p)).is_file()
+        ]
+
+    def inference_path(self):
+        if self.best_model_path:
+            return self.best_model_path
+        if self.save_last:
+            last = Path(self.dirpath) / "last.ckpt"
+            if last.is_file():
+                return str(last.resolve())
+        return None
+
     def _save_files(self, state, *destinations):
         """Serialize once and link the other names to the same checkpoint."""
         saved = None
@@ -224,9 +277,8 @@ class ModelCheckpoint:
             dest = Path(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if saved is None:
-                tmp = dest.with_suffix(".ckpt.tmp")
-                torch.save(state, tmp)
-                tmp.replace(dest)
+                with atomic_output(dest) as tmp:
+                    torch.save(state, tmp)
                 saved = dest
             else:
                 _link_checkpoint(saved, dest)
@@ -243,7 +295,10 @@ class ModelCheckpoint:
                 template = template.replace("{" + key + ":", key + "={" + key + ":").replace(
                     "{" + key + "}", key + "={" + key + "}"
                 )
-        return folder / (template.format(epoch=epoch, step=step, **values) + ".ckpt")
+        name = template.format(epoch=epoch, step=step, **values) + ".ckpt"
+        if Path(name).name != name or "\\" in name:
+            raise ValueError("Checkpoint filename must be a single filename")
+        return folder / name
 
     def _write_report(self, run, folder, improved):
         best = self.best_model_path
@@ -288,6 +343,8 @@ class RichModelSummary:
 
 @dataclass
 class RichProgressBar:
+    objective: str | None = None
+    monitor: str | None = None
     live: bool = True
 
     @contextmanager
@@ -350,12 +407,13 @@ class RichProgressBar:
         for key, value in scores.items():
             if key.endswith("_best"):
                 continue
-            name = key.lower().split("/")[-1]
-            style = None
-            if "loss" in name:
-                style = "bold bright_red"
-            elif name in {"acc", "accuracy"} or name.endswith(("_acc", "_accuracy")):
-                style = "bold bright_green"
+            style = (
+                "bold bright_red"
+                if key == self.objective
+                else "bold bright_green"
+                if key == self.monitor
+                else None
+            )
             if values:
                 values.append(" ")
             values.append(f"{key}={value:.4f}", style=style)
@@ -389,3 +447,55 @@ class RichProgressBar:
             console=self.console,
             soft_wrap=True,
         )
+
+
+@dataclass
+class TrainingEvents:
+    """Report one fold's metrics and make validation decisions."""
+
+    monitor: str
+    mode: str
+    early: object
+    progress: object
+    loggers: list
+    check_finite: bool
+    min_epochs: int
+    step: int = 0
+    best: float | None = None
+    metrics: dict = field(default_factory=dict)
+    current: dict = field(default_factory=dict)
+    epoch: int = 0
+    stopped: bool = False
+    validated: bool = False
+
+    def begin(self, epoch, epochs, lr):
+        self.epoch = epoch
+        self.current.clear()
+        self.validated = self.stopped = False
+        if self.progress:
+            self.progress.begin_epoch(epoch, epochs, lr)
+
+    def record(self, stage, scores):
+        if self.check_finite and not all(math.isfinite(v) for v in scores.values()):
+            raise FloatingPointError(f"Non-finite {stage} metrics: {scores}")
+        self.current.update({f"{stage}/{k}": float(v) for k, v in scores.items()})
+        self.metrics.update(
+            record_metrics(stage, scores, epoch=self.epoch, step=self.step, loggers=self.loggers)
+        )
+        if self.progress:
+            self.progress.record(stage, scores)
+
+    def on_validation(self, scores, *, mid_epoch):
+        key = self.monitor.removeprefix("val/")
+        if key not in scores:
+            raise ValueError(f"Missing validation metric {key!r}. Available: {list(scores)}")
+        value = float(scores[key])
+        sign = direction(self.mode)
+        if self.best is None or sign * value > sign * self.best:
+            self.best = value
+        self.validated = True
+        self.record("val", {**scores, f"{key}_best": self.best})
+        early = self.early
+        if early and not (mid_epoch and early.check_on_train_epoch_end):
+            self.stopped = early.check(self.metrics) and self.epoch + 1 >= self.min_epochs
+        return self.stopped

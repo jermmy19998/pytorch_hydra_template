@@ -1,9 +1,8 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-
-from tests.helpers.run_if import RunIf
-from tests.helpers.run_sh_command import run_ddp, run_sh_command
 
 
 @pytest.fixture
@@ -25,7 +24,7 @@ def test_experiments(sweep) -> None:
         "trainer.fast_dev_run=true",
         "logger=[]",
     ]
-    run_sh_command(command)
+    subprocess.run([sys.executable, *command], check=True)
 
 
 @pytest.mark.slow
@@ -37,47 +36,4 @@ def test_hydra_sweep(sweep) -> None:
         "logger=[]",
     ]
 
-    run_sh_command(command)
-
-
-@pytest.mark.slow
-def test_hydra_sweep_ddp_sim(sweep) -> None:
-    command = [
-        *sweep,
-        "trainer=ddp_sim",
-        "trainer.max_epochs=3",
-        "trainer.limit_train_batches=0.01",
-        "trainer.limit_val_batches=0.1",
-        "optimizer.lr=0.005,0.01,0.02",
-        "logger=[]",
-    ]
-    run_ddp(command)
-
-
-@pytest.mark.slow
-def test_optuna_sweep(sweep) -> None:
-    command = [
-        *sweep,
-        "hparams_search=mnist_optuna",
-        "hydra.sweeper.n_trials=10",
-        "hydra.sweeper.sampler.n_startup_trials=5",
-        "trainer.fast_dev_run=true",
-        "logger=[]",
-    ]
-    run_sh_command(command)
-
-
-@RunIf(wandb=True)
-@pytest.mark.slow
-def test_optuna_sweep_ddp_sim_wandb(sweep) -> None:
-    command = [
-        *sweep,
-        "hparams_search=mnist_optuna",
-        "hydra.sweeper.n_trials=5",
-        "trainer=ddp_sim",
-        "trainer.max_epochs=3",
-        "trainer.limit_train_batches=0.01",
-        "trainer.limit_val_batches=0.1",
-        "logger=wandb",
-    ]
-    run_ddp(command)
+    subprocess.run([sys.executable, *command], check=True)

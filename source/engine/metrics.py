@@ -1,40 +1,21 @@
-"""Classification metrics with support for uneven DDP evaluation shards."""
+"""Per-epoch TorchMetrics state, isolated from mid-epoch validation."""
 
-import torch
-from torch import distributed as dist
-
-
-def _reduced(values, sync_dist):
-    """Reduce a copy so repeated compute calls never double-count samples."""
-    if not sync_dist or not dist.is_initialized():
-        return values
-    result = values.clone()
-    dist.all_reduce(result)
-    return result
+from torchmetrics import MeanMetric, MetricCollection
+from torchmetrics.classification import MulticlassAccuracy
 
 
-class ClassificationMetrics:
-    def __init__(self, device):
-        self.totals = torch.zeros(3, device=device)
-
-    @torch.no_grad()
-    def update(self, loss, predictions, targets):
-        if predictions.ndim > targets.ndim:
-            predictions = predictions.argmax(dim=1)
-        self.totals[0] += loss.detach().float() * targets.numel()
-        self.totals[1] += (predictions == targets).sum()
-        self.totals[2] += targets.numel()
-
-    def compute(self, *, sync_dist=True):
-        totals = _reduced(self.totals, sync_dist)
-        loss, correct, count = totals.tolist()
-        if not count:
-            raise ValueError("No samples in epoch")
-        return {"loss": loss / count, "acc": correct / count}
+def epoch_metrics(device, metrics, *, distributed=False):
+    components = (
+        {"acc": MulticlassAccuracy(average="micro", sync_on_compute=distributed)}
+        if metrics is None
+        else {name: create(sync_on_compute=distributed) for name, create in metrics.items()}
+    )
+    scores = MetricCollection(components).to(device)
+    loss = MeanMetric(sync_on_compute=distributed, nan_strategy="disable").to(device)
+    return loss, scores
 
 
-def build_meter(config):
-    """Create a fresh accumulator per epoch."""
-    from hydra.utils import call as initialize
-
-    return initialize(config)
+def compute_scores(loss, metrics):
+    if not loss.update_called:
+        raise ValueError("No samples in epoch")
+    return {"loss": loss.compute().item(), **{k: v.item() for k, v in metrics.compute().items()}}

@@ -1,14 +1,31 @@
 """Serialize and restore native training state at epoch boundaries."""
 
 import random
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-import torch.distributed as dist
 
 
-def _local_rng(device):
+def evaluation_model(model, average):
+    if average is not None and average.n_averaged.item():
+        return average.module
+    return model
+
+
+@contextmanager
+def atomic_output(path):
+    path = Path(path)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        output = Path(temp) / path.name
+        yield output
+        output.replace(path)
+
+
+def local_rng(device):
     rng = np.random.get_state()
     return {
         "rng": torch.get_rng_state(),
@@ -18,17 +35,7 @@ def _local_rng(device):
     }
 
 
-def collect_rng(device):
-    """Collect one RNG stream per process, not just the writer's stream."""
-    local = _local_rng(device)
-    if not dist.is_initialized():
-        return [local]
-    states = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
-    dist.gather_object(local, states, dst=0)
-    return states
-
-
-def resume_signature(cfg, world_size):
+def resume_signature(cfg):
     """Compare update semantics before restoring optimizer or random streams."""
     from omegaconf import OmegaConf
 
@@ -49,10 +56,19 @@ def resume_signature(cfg, world_size):
         "metric",
     )
     settings = resolved_fields(cfg, keys)
-    settings["task"] = "classification"  # Match earlier checkpoint signatures.
-    settings["world_size"] = world_size
-    settings["data"] = {k: cfg.data.get(k) for k in ("batch_size", "seed")}
-    settings["transforms"] = OmegaConf.to_container(cfg.data.transforms, resolve=True)
+    if not cfg.ema:
+        settings.pop("ema_decay", None)
+    if not cfg.swa:
+        settings.pop("swa_start", None)
+    if cfg.aggregation != "topk_mean":
+        settings.pop("top_k", None)
+    settings["data"] = resolved_fields(cfg.data, ("batch_size", "dataset"))
+    transforms = OmegaConf.to_container(cfg.data.transforms, resolve=True)
+    if cfg.data.input_type != "rgb":
+        transforms.pop("rgb", None)
+    if cfg.data.input_type in ("rgb", "3d"):
+        transforms.pop("grayscale", None)
+    settings["transforms"] = transforms
     settings["trainer"] = {
         k: cfg.trainer.get(k)
         for k in (
@@ -60,7 +76,6 @@ def resume_signature(cfg, world_size):
             "accumulate_grad_batches",
             "gradient_clip_val",
             "limit_train_batches",
-            "sync_batchnorm",
             "check_val_every_n_epoch",
             "val_check_interval",
             "limit_val_batches",
@@ -70,11 +85,35 @@ def resume_signature(cfg, world_size):
     return settings
 
 
+def prepare_checkpoint(cfg, checkpoint, run, components, *, world_size):
+    """Bind the same set of components for restoring and saving epoch state."""
+    if not checkpoint and not cfg.ckpt_path:
+        return 0, 0, None, None
+    if checkpoint:
+        checkpoint.objective = f"val/{cfg.objective}" if cfg.objective else None
+        if not checkpoint.dirpath:
+            checkpoint.dirpath = Path(cfg.trainer.default_root_dir) / "checkpoints"
+    signature = resume_signature(cfg)
+    signature.update(world_size=world_size, data_sha256=run["data_sha256"])
+    components = {
+        **components,
+        "monitor": cfg.metric.monitor,
+        "mode": cfg.metric.mode,
+        "signature": signature,
+    }
+    start, step, best = 0, 0, None
+    if cfg.ckpt_path:
+        start, step, best = resume_checkpoint(
+            cfg.ckpt_path, checkpoint=checkpoint, strict=cfg.strict_resume, **components
+        )
+    return start, step, best, partial(checkpoint_state, run=run, **components)
+
+
 def checkpoint_state(
     weights_only=False,
+    streams=None,
     *,
     run=None,
-    rank_rng=None,
     average=None,
     signature=None,
     model,
@@ -91,9 +130,7 @@ def checkpoint_state(
     device,
 ):
     state = {
-        "state_dict": (
-            average.module if average is not None and average.n_averaged.item() else model
-        ).state_dict(),
+        "state_dict": evaluation_model(model, average).state_dict(),
         "epoch": epoch,
         "global_step": global_step,
     }
@@ -101,27 +138,23 @@ def checkpoint_state(
         state["run"] = run
     if weights_only:
         return state
-    if rank_rng is None:
-        rank_rng = [_local_rng(device)]
     state.update(
         signature=signature,
         raw_model=model.state_dict() if average is not None else None,
         average=average.state_dict() if average is not None else None,
-        plateau=scheduler.lr_scheduler.state_dict()
-        if hasattr(scheduler, "lr_scheduler")
-        else None,
         optimizer=optimizer.state_dict(),
         scheduler=scheduler.state_dict() if scheduler else None,
         scaler=scaler.state_dict(),
         best_score=best_score,
         monitor=monitor,
         mode=mode,
-        data=data.state_dict(),
+        data=data,
         checkpoint=None,
         early=(early.best, early.wait) if early else None,
-        rank_rng=rank_rng,
-        **rank_rng[0],
+        **local_rng(device),
     )
+    if streams:
+        state["rank_rng"] = streams
     return state
 
 
@@ -129,41 +162,6 @@ def load_weights(model, path):
     state = torch.load(path, map_location="cpu", weights_only=True)
     model.load_state_dict(state.get("state_dict", state))
     return state
-
-
-def _validate_resume(state, signature, data):
-    previous = state.get("signature")
-    previous_data = previous.get("data", {}) if previous is not None else {}
-    target = previous_data.get("_target_")
-    legacy = target in {
-        "source.dataset.dataset.MNISTDataModule",
-        "source.dataset.mnist_datamodule.MNISTDataModule",
-    }
-    if legacy or target is None:
-        previous_data.pop("_target_", None)
-    # These are the historical defaults, not the current training configuration.
-    if previous is not None and "transforms" not in previous:
-        previous["transforms"] = {
-            "mean": [0.1307],
-            "std": [0.3081],
-            "horizontal_flip": 0.0,
-            "vertical_flip": 0.0,
-            "rgb_mean": None,
-            "rgb_std": None,
-        }
-    if previous is not None and previous != signature:
-        changed = [key for key in previous if previous[key] != signature.get(key)]
-        raise ValueError(f"Resume settings differ: {changed}")
-    if len(state.get("rank_rng", [state])) != (
-        dist.get_world_size() if dist.is_initialized() else 1
-    ):
-        raise ValueError("Resume world size differs")
-    digest = state.get("run", {}).get("data_sha256")
-    if digest and (
-        not hasattr(data, "fingerprint")
-        or (data.fingerprint(legacy=True) if legacy else data.fingerprint()) != digest
-    ):
-        raise ValueError("Resume dataset fingerprint differs")
 
 
 def resume_checkpoint(
@@ -183,66 +181,46 @@ def resume_checkpoint(
     signature=None,
     strict=True,
 ):
-    state = load_weights(model, path)
+    state = torch.load(path, map_location="cpu", weights_only=True)
     if "optimizer" not in state:
         raise ValueError("Resume requires a full native checkpoint, not weights alone")
-    if (state.get("monitor", "val/acc"), state.get("mode", "max")) != (monitor, mode):
+    if (state.get("monitor", monitor), state.get("mode", mode)) != (monitor, mode):
         raise ValueError("Resume requires the same metric monitor and mode")
+    if any(data[key] != state["data"][key] for key in ("fold", "fold_sha256")):
+        raise ValueError("Checkpoint fold or manifest differs")
     if strict:
-        _validate_resume(state, signature, data)
-    if state.get("raw_model") is not None:
-        model.load_state_dict(state["raw_model"])
+        if data != state["data"]:
+            raise ValueError("Checkpoint input settings differ")
+        previous = state["signature"]
+        if previous != signature:
+            changed = [
+                key
+                for key in previous.keys() | signature.keys()
+                if previous.get(key) != signature.get(key)
+            ]
+            raise ValueError(f"Resume settings differ: {changed}")
+    model.load_state_dict(
+        state["raw_model"] if state.get("raw_model") is not None else state["state_dict"]
+    )
     if average is not None:
         if state.get("average") is None:
             raise ValueError("Checkpoint has no matching averaged model")
         average.load_state_dict(state["average"])
     optimizer.load_state_dict(state["optimizer"])
     if scheduler and state["scheduler"] is not None:
-        if hasattr(scheduler, "t_initial") and "t_initial" not in state["scheduler"]:
-            raise ValueError(
-                "Legacy cosine state cannot be resumed with timm; use the original snapshot"
-            )
         scheduler.load_state_dict(state["scheduler"])
-        if hasattr(scheduler, "lr_scheduler"):
-            inner = state.get("plateau") or state["scheduler"]
-            if "num_bad_epochs" in inner:
-                scheduler.lr_scheduler.load_state_dict(inner)
     scaler.load_state_dict(state["scaler"])
-    if data.state_dict() != state["data"]:
-        raise ValueError(
-            "Checkpoint fold settings differ. Use the original fold.csv and input settings; replay pre-CSV runs with their archived code."
-        )
     if early and state["early"]:
         early.best, early.wait = state["early"]
     if checkpoint and state["checkpoint"]:
-        scores, best = state["checkpoint"]
+        checkpoint.restore(path, state)
+    if "rank_rng" in state and signature and signature.get("world_size", 1) > 1:
+        from accelerate import PartialState
 
-        def relocated(p):
-            candidate = Path(path).resolve().parent / Path(p).name
-            return str(candidate) if candidate.is_file() else p
-
-        checkpoint.scores = {
-            relocated(p): v for p, v in scores.items() if Path(relocated(p)).is_file()
-        }
-        checkpoint.best_model_path = (
-            relocated(best)
-            if best and checkpoint.save_top_k and Path(relocated(best)).is_file()
-            else ""
-        )
-        if not checkpoint.best_model_path:
-            checkpoint.scores.clear()
-        elif scores and max(checkpoint.scores.values(), default=None) != max(scores.values()):
-            # The canonical best may have been copied without its ranked alias.
-            checkpoint.scores[checkpoint.best_model_path] = max(scores.values())
-        checkpoint.archives = [
-            relocated(p) for p in state.get("archives", []) if Path(relocated(p)).is_file()
-        ]
-    streams = state.get("rank_rng", [state])
-    rank = dist.get_rank() if dist.is_initialized() else 0
-    stream = streams[rank % len(streams)]
-    torch.set_rng_state(stream["rng"])
-    random.setstate(stream["python_rng"])
-    np.random.set_state(stream["numpy_rng"])
-    if device.type == "cuda" and stream["cuda_rng"] is not None:
-        torch.cuda.set_rng_state(stream["cuda_rng"], device)
+        state.update(state["rank_rng"][PartialState().process_index])
+    torch.set_rng_state(state["rng"])
+    random.setstate(state["python_rng"])
+    np.random.set_state(state["numpy_rng"])
+    if device.type == "cuda" and state["cuda_rng"] is not None:
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
     return state["epoch"] + 1, state["global_step"], state.get("best_score", state.get("best_acc"))

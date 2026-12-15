@@ -1,9 +1,9 @@
 """Export a native checkpoint as weights, TorchScript or a dynamic-batch ONNX model."""
 
-import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import hydra
 import rootutils
 import torch
 from omegaconf import OmegaConf
@@ -12,9 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if (ROOT / ".project-root").is_file():
     rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
-from hydra.utils import call as initialize
-
+from configs import CONFIG_DIR, PRESETS
 from source.engine.checkpoint import load_weights
+from source.utils.runtime import build_model
 
 
 def export_onnx(model, path, shape):
@@ -66,34 +66,38 @@ def export_model(model, checkpoint, output, shape=(1, 28, 28)):
         path.replace(output)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path, help="Native checkpoint or state dict")
-    parser.add_argument("output", type=Path, help="New .pt, .pth, .torchscript or .onnx file")
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help="Trusted model YAML or snapshot resolved.yaml",
-    )
-    parser.add_argument(
-        "--shape",
-        nargs="+",
-        type=int,
-        default=[1, 28, 28],
-        help="ONNX input dimensions without batch",
-    )
-    args = parser.parse_args()
-    from configs import PRESETS
+def model_config(path):
+    """External files may select only model factories declared by the local project."""
+    config = OmegaConf.load(path)
+    model = config.get("model", config)
+    allowed = set()
 
-    cfg = (
-        OmegaConf.load(args.config)
-        if args.config
-        else OmegaConf.create(PRESETS["groups"]["model"]["mnist"])
-    )
-    model = initialize(cfg.get("model", cfg))
-    export_model(model, args.checkpoint, args.output, args.shape)
-    print(f"Exported {args.output.resolve()}")
+    def visit(node, *, trusted=False):
+        if isinstance(node, dict):
+            if "_target_" in node:
+                target = node["_target_"]
+                if trusted:
+                    allowed.add(target)
+                elif target not in allowed:
+                    raise ValueError(f"Unknown model target: {target}")
+            for item in node.values():
+                visit(item, trusted=trusted)
+        elif isinstance(node, list):
+            for item in node:
+                visit(item, trusted=trusted)
+
+    visit(PRESETS["groups"]["model"], trusted=True)
+    resolved = OmegaConf.to_container(model, resolve=True)
+    visit(resolved)
+    return OmegaConf.create(resolved)
+
+
+@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="export")
+def main(cfg):
+    target = model_config(cfg.config) if cfg.config else cfg.model
+    model = build_model(target, restore=True)
+    export_model(model, cfg.checkpoint, cfg.output, cfg.shape)
+    print(f"Exported {Path(cfg.output).resolve()}")
 
 
 if __name__ == "__main__":

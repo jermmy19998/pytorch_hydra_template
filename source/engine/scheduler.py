@@ -1,8 +1,8 @@
-"""Build native timm schedulers; all configured durations are in epochs."""
+"""Native PyTorch learning-rate schedules with optional linear warmup."""
 
 from hydra.utils import call as initialize
 from omegaconf import OmegaConf
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import CosineAnnealingLR, ReduceLROnPlateau
 
 
 def build_scheduler(config, optimizer, updates_per_epoch=1):
@@ -13,41 +13,45 @@ def build_scheduler(config, optimizer, updates_per_epoch=1):
     interval = opts.pop("interval", "epoch")
     if interval not in ("epoch", "step"):
         raise ValueError("scheduler.interval must be epoch or step")
-    if opts["_target_"].startswith("timm."):
-        if opts["warmup_lr"] < 0 or opts["min_lr"] < 0:
-            raise ValueError("Warmup and minimum learning rates must be non-negative")
-        scale = updates_per_epoch if interval == "step" else 1
-        warmup = opts.pop("warmup_epochs")
-        if type(warmup) is not int or warmup < 0:
-            raise ValueError("warmup_epochs must be a non-negative integer")
-        opts.update(
-            warmup_t=warmup * scale,
-            warmup_lr_init=opts.pop("warmup_lr"),
-            lr_min=opts.pop("min_lr"),
-        )
-        if "T_max" in opts:
-            duration = opts.pop("T_max") - warmup
-            if duration <= 0:
-                raise ValueError("cosine requires warmup_epochs < T_max")
-            opts.update(
-                t_initial=duration * scale, warmup_prefix=True, t_in_epochs=interval == "epoch"
-            )
-        else:
-            if interval != "epoch":
-                raise ValueError("plateau requires scheduler.interval=epoch")
-            opts.update(decay_rate=opts.pop("factor"), patience_t=opts.pop("patience"))
-    return initialize(opts, _partial_=True)(optimizer=optimizer)
+    epochs = opts.pop("warmup_epochs", 0)
+    if type(epochs) is not int or epochs < 0:
+        raise ValueError("warmup_epochs must be a non-negative integer")
+    start = opts.pop("warmup_lr", 0.0)
+    if start < 0 or opts.get("min_lr", 0) < 0:
+        raise ValueError("Warmup and minimum learning rates must be non-negative")
+    scale = updates_per_epoch if interval == "step" else 1
+    if opts["_target_"] == "torch.optim.lr_scheduler.CosineAnnealingLR":
+        opts["T_max"] = (opts["T_max"] - epochs) * scale
+        if opts["T_max"] <= 0:
+            raise ValueError("cosine requires warmup_epochs < T_max")
+        opts["eta_min"] = opts.pop("min_lr", 0.0)
+    scheduler = initialize(opts, _partial_=True)(optimizer=optimizer)
+    if isinstance(scheduler, ReduceLROnPlateau) and interval != "epoch":
+        raise ValueError("plateau requires scheduler.interval=epoch")
+    # Plateau requires a metric and cannot participate in SequentialLR.
+    if epochs:
+        scheduler.warmup_steps = epochs * scale
+        scheduler.warmup_lrs = [group["lr"] for group in optimizer.param_groups]
+        for group in optimizer.param_groups:
+            group["lr"] = start
+    return scheduler
 
 
 def step_scheduler(scheduler, config, metrics, validated, epoch):
-    if scheduler is None or config.get("interval") == "step":
+    """Advance once per completed epoch or successful optimizer update (zero-based)."""
+    if scheduler is None:
         return
-    monitor = config.get("monitor", "val/loss")
-    value = metrics.get(monitor) if validated or not monitor.startswith("val/") else None
-    if hasattr(scheduler, "step_update"):
-        scheduler.step(epoch + 1, metric=float(value) if value is not None else None)
-    elif isinstance(scheduler, ReduceLROnPlateau):
-        if value is not None:
-            scheduler.step(value)
-    else:
+    if epoch < getattr(scheduler, "warmup_steps", 0):
+        fraction = (epoch + 1) / scheduler.warmup_steps
+        start = config.get("warmup_lr", 0.0)
+        for group, base in zip(
+            scheduler.optimizer.param_groups, scheduler.warmup_lrs, strict=True
+        ):
+            group["lr"] = start + (base - start) * fraction
+        return
+    if isinstance(scheduler, ReduceLROnPlateau):
+        monitor = config.monitor
+        if (validated or not monitor.startswith("val/")) and monitor in metrics:
+            scheduler.step(metrics[monitor])
+    elif not isinstance(scheduler, CosineAnnealingLR) or scheduler.last_epoch < scheduler.T_max:
         scheduler.step()

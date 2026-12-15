@@ -3,12 +3,7 @@
 from contextlib import nullcontext
 
 import torch
-from more_itertools import peekable
-from torch import distributed as dist
 from torch import nn
-from torch.nn.parallel import DistributedDataParallel
-
-from .metrics import ClassificationMetrics
 
 
 def model_output(model, images):
@@ -34,6 +29,19 @@ def validate_accumulation(accumulation):
         raise ValueError("accumulate_grad_batches must be a positive integer")
 
 
+def _updates(loader, accumulation):
+    """Look ahead only inside a window so a short tail still triggers an optimizer update."""
+    batches = iter(loader)
+    for batch in batches:
+        for _ in range(accumulation - 1):
+            following = next(batches, None)
+            if following is None:
+                break
+            yield batch, False
+            batch = following
+        yield batch, True
+
+
 def train_one_epoch(
     model,
     loader,
@@ -41,45 +49,49 @@ def train_one_epoch(
     optimizer,
     device,
     *,
+    accelerator=None,
     scaler=None,
     amp_dtype=None,
     max_grad_norm=None,
     on_batch_end=None,
-    meter=None,
+    metrics=None,
     accumulate_grad_batches=1,
     check_finite=True,
     on_update=None,
 ):
     """Average sample losses over each update, including a short final window."""
+    from .metrics import compute_scores, epoch_metrics
+
     validate_accumulation(accumulate_grad_batches)
     model.train()
     device = torch.device(device)
-    metrics = meter(device) if meter else ClassificationMetrics(device)
+    loss_mean, scores = epoch_metrics(device, metrics, distributed=accelerator is not None)
     if scaler is None:
         scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
     samples = 0
-    batches = peekable(loader) if accumulate_grad_batches > 1 else loader
-    for step, batch in enumerate(batches, 1):
-        # Only peek within a window, never across an optimizer update or validation.
-        update = step % accumulate_grad_batches == 0 or not batches
+    for step, (batch, update) in enumerate(_updates(loader, accumulate_grad_batches), 1):
         size = len(batch[0])
         if not samples:
             optimizer.zero_grad(set_to_none=True)
             normalizer = size * accumulate_grad_batches
             finite = None
         samples += size
-        defer = not update and isinstance(model, DistributedDataParallel)
-        with model.no_sync() if defer else nullcontext():
+        with accelerator.no_sync(model) if accelerator and not update else nullcontext():
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 loss, outputs, targets = forward_batch(model, batch, criterion, device)
-            metrics.update(loss, outputs, targets)
+            loss_mean.update(loss.detach().float().expand(size))
+            scores.update(outputs.detach(), targets)
             del outputs, targets
             if check_finite:
                 ok = torch.isfinite(loss.detach())
                 finite = ok if finite is None else finite & ok
             if accumulate_grad_batches > 1:
                 loss = loss * (size / normalizer)
-            scaler.scale(loss).backward()
+            scaled_loss = scaler.scale(loss)
+            if accelerator:
+                accelerator.backward(scaled_loss)
+            else:
+                scaled_loss.backward()
         if not update:
             continue
         # Correct short or uneven windows before AMP unscaling and clipping.
@@ -88,15 +100,14 @@ def train_one_epoch(
                 if param.grad is not None:
                     param.grad.mul_(normalizer / samples)
         samples = 0
-        if check_finite:
-            if isinstance(model, DistributedDataParallel):
-                dist.all_reduce(finite, op=dist.ReduceOp.MIN)
-            if not finite:
-                raise FloatingPointError(f"Non-finite training loss at batch {step}")
+        if check_finite and accelerator:
+            finite = accelerator.reduce(finite.int(), reduction="sum") == accelerator.num_processes
+        if check_finite and not finite:
+            raise FloatingPointError(f"Non-finite training loss at batch {step}")
         _optimizer_step(model, optimizer, scaler, max_grad_norm, check_finite, on_update)
         if on_batch_end is not None and on_batch_end(step):
             break
-    return metrics.compute()
+    return compute_scores(loss_mean, scores)
 
 
 def _optimizer_step(model, optimizer, scaler, max_grad_norm, check_finite, on_update):
@@ -130,31 +141,26 @@ def valid_one_epoch(
     device,
     *,
     amp_dtype=None,
-    meter=None,
+    metrics=None,
     return_predictions=False,
-    sync_dist=True,
 ):
     """Return scores, optionally with local predictions and targets in loader order."""
+    from .metrics import compute_scores, epoch_metrics
+
     model.eval()
     device = torch.device(device)
-    metrics = meter(device) if meter else ClassificationMetrics(device)
-    # Rank-zero OOF uses the full dataset without any distributed collectives.
-    if isinstance(model, DistributedDataParallel):
-        model = model.module
-    if sync_dist and dist.is_initialized():
-        for buffer in model.buffers():
-            dist.broadcast(buffer, 0)
-
+    loss_mean, scores = epoch_metrics(device, metrics)
     predictions, labels = [], []
     for batch in loader:
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             loss, logits, targets = forward_batch(model, batch, criterion, device)
-        metrics.update(loss, logits, targets)
+        loss_mean.update(loss.float().expand(len(targets)))
+        scores.update(logits, targets)
         if return_predictions:
             predictions.append(predictions_from_logits(logits).cpu())
             labels.append(targets.cpu())
 
-    scores = metrics.compute(sync_dist=sync_dist)
+    scores = compute_scores(loss_mean, scores)
     if return_predictions:
         return scores, _combine(predictions), _combine(labels)
     return scores

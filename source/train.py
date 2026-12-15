@@ -1,435 +1,305 @@
-"""Fold and epoch scheduling. Batch computation lives in source.engine."""
+"""Hydra entry point and native PyTorch training loop."""
 
 import logging
-import math
-import os
-from contextlib import ExitStack
-from functools import partial
+from math import ceil
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
 import hydra
 import rootutils
 import torch
-import torch.distributed as dist
-from omegaconf import DictConfig
+from hydra.utils import instantiate
+from omegaconf import DictConfig, open_dict
 
 if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
     rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
-else:
-    os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
+
 from configs import CONFIG_DIR
 from source import engine
-from source.dataset.dataloader import (
-    batch_count,
-    batch_limit,
-    batches,
-    build_loaders,
-    oof_loader,
-    set_loader_epoch,
-)
-from source.dataset.dataset import build_datasets, selected_folds
-from source.dataset.io import training_rows
-from source.engine import loss
-from source.engine import metrics as classification_metrics
-from source.engine.aggregation import validate_labels, validation_volumes, volume_metrics
-from source.engine.callbacks import (
-    EarlyStopping,
-    ModelCheckpoint,
-    RichModelSummary,
-    RichProgressBar,
-    direction,
-)
-from source.engine.checkpoint import (
-    checkpoint_state,
-    collect_rng,
-    load_weights,
-    resume_checkpoint,
-    resume_signature,
-)
-from source.engine.distributed import build_device, distributed_cli, launch, world_size, wrap_ddp
+from source.dataset import dataloader
+from source.dataset.dataset import build_datasets
+from source.dataset.io import fingerprint, freeze_manifest, resolve_folds, training_rows
+from source.engine.callbacks import TrainingEvents
+from source.engine.checkpoint import evaluation_model, load_weights, prepare_checkpoint
 from source.engine.engine import validate_accumulation
 from source.engine.optimizer import build_average, build_optimizer, update_swa
 from source.engine.scheduler import build_scheduler, step_scheduler
-from source.oof import aggregate_folds, save_oof
-from source.utils import parallel
+from source.utils import runtime
 from source.utils.console import extras
-from source.utils.logging import (
-    current_rank,
-    log_hyperparameters,
-    record_metrics,
-    run_metadata,
-    task_wrapper,
-)
-from source.utils.runtime import amp_dtype_for, build_components, find_callback, training_flags
-from source.utils.snapshot import freeze_manifest, save_snapshot
-
-log = logging.getLogger(__name__)
+from source.utils.logging import open_loggers, run_metadata, summarize_run
 
 
-@task_wrapper
 def train(cfg: DictConfig):
-    """Freeze one CSV, schedule independent folds, then merge the requested OOF rows."""
-    if any(key in cfg for key in ("train", "test")):
-        raise ValueError("Use inference.py for prediction; train and test switches were removed")
-    if type(cfg.oof) is not bool:
-        raise ValueError("oof must be true or false")
-
+    """Select the folds once and report only results from this invocation."""
     rows = training_rows(cfg.data)
-    folds = selected_folds(cfg, rows)
-    devices = parallel.fold_devices(cfg, folds) if cfg.parallel else []
-    primary = current_rank() == 0
+    folds = resolve_folds(cfg, rows)
+    if cfg.ckpt_path and len(folds) != 1:
+        raise ValueError("Resume requires exactly one fold")
+
+    runtime.check_output(cfg)
     root = Path(cfg.paths.output_dir)
-    frozen = str((root / "fold.csv").resolve())
-    if primary:
-        freeze_manifest(cfg, rows, folds, root)
+    manifest_hash = freeze_manifest(cfg, rows, folds, root)
+    data_hash = fingerprint(rows, manifest_hash) if cfg.hash_files else manifest_hash
+    extras(cfg)
+
     jobs = []
     for fold in folds:
         job = cfg.copy()
         job.fold = fold
-        job.data.fold_csv = frozen
-        job.data.columns = job.data.image_root = None
-        if devices:
-            job.trainer.accelerator = "gpu"
+        with open_dict(job):
+            job.fold_sha256 = manifest_hash
+            job.data_sha256 = data_hash
         job.paths.output_dir = str(root / f"fold_{fold}")
         jobs.append(job)
-    if dist.is_initialized():
-        dist.barrier()
-    outputs = parallel.parallel_folds(jobs, devices) if len(devices) > 1 else None
-    files, results = {}, {}
-    for index, job in enumerate(jobs):
-        if outputs is None:
-            metrics, objects = train_split(job, rows)
-            path = objects["inference_path"]
-            if len(jobs) > 1:
-                del objects
-        else:
-            metrics, path = outputs[index]
-        results[job.fold] = {"metrics": metrics, "best_model_path": path}
-        if any(k.startswith("oof/") for k in metrics):
-            files[job.fold] = Path(job.paths.output_dir) / "oof.csv"
-    if primary:
-        metrics = aggregate_folds(
-            results, files, root, cfg.metric.monitor, rows, cfg.aggregation, cfg.top_k
+
+    results = runtime.run_folds(jobs, rows, train_fold)
+    scores = summarize_run(results, root)
+    if cfg.oof and not cfg.trainer.fast_dev_run:
+        from source.engine.oof import summarize_oof
+
+        scores.update(
+            summarize_oof(results, rows, root, cfg.metric.monitor, cfg.aggregation, cfg.top_k)
         )
-    return metrics, objects if len(jobs) == 1 else {"cfg": cfg, "folds": results}
+    objects = results[folds[0]] if len(folds) == 1 else {"folds": results}
+    return scores, objects
 
 
-def train_split(cfg: DictConfig, rows=None):
-    """Train a fresh model on one CSV split."""
-    primary = current_rank() == 0
+def setup_fold(cfg, rows, device, stack, *, accelerator=None, concurrent=False):
+    """Create fresh training components and output streams for this fold."""
     options = cfg.trainer
-    flags = training_flags(
-        options.deterministic,
-        options.get("detect_anomaly", False),
-        options.get("benchmark", False),
+    primary = accelerator is None or accelerator.is_main_process
+    accumulation = options.accumulate_grad_batches
+    validate_accumulation(accumulation)
+    if accelerator and cfg.data.batch_size % accelerator.num_processes:
+        raise ValueError("Global batch size must be divisible by the number of processes")
+    if cfg.seed is not None:
+        runtime.seed_everything(cfg.seed)
+
+    split = build_datasets(cfg.data, cfg.fold, rows, manifest_hash=cfg.fold_sha256)
+    train_loader, valid_loader = dataloader.build_loaders(
+        cfg.data, split, seed=cfg.seed, overfit=options.overfit_batches
     )
-    with flags, ExitStack() as stack:
-        device = build_device(options)
-        model, callbacks, loggers = build_components(cfg, stack)
-        data = build_datasets(cfg.data, cfg.fold, rows)
-        model.to(device)
-        evaluation_model = model
-        criterion = loss.build_loss(cfg.loss, device)
-        meter = classification_metrics.build_meter(cfg.metric.meter)
-        progress = find_callback(callbacks, RichProgressBar) if primary else None
-        if progress:
-            stack.enter_context(progress.display(cfg.fold, cfg.get("parallel", False)))
-        profile = primary and options.get("profiler")
-        metrics = {}
-        epoch_metrics = {}
-        dtype = amp_dtype_for(device, options.get("precision", 32))
+    model = runtime.build_model(cfg.model, restore=bool(cfg.ckpt_path)).to(device)
+    net = torch.compile(model) if options.compile else model
+    if accelerator:
+        net, train_loader = accelerator.prepare(net, train_loader)
 
-        grouped = cfg.aggregation != "none"
-        weak_labels = validate_labels(cfg, data)
-        fast = options.get("fast_dev_run", False)
+    count = dataloader.batch_count(len(train_loader), dataloader.batch_limit(options, "train"))
+    optimizer = build_optimizer(cfg.optimizer, model)
+    scheduler = build_scheduler(cfg.get("scheduler"), optimizer, ceil(count / accumulation))
+    dtype = runtime.amp_dtype_for(device, options.precision)
+    criterion = instantiate(cfg.loss)
+    batch = {
+        "device": device,
+        "criterion": criterion.to(device) if hasattr(criterion, "to") else criterion,
+        "metrics": {
+            name: instantiate(node, _partial_=True) for name, node in cfg.metric.metrics.items()
+        },
+        "amp_dtype": dtype,
+    }
 
-        def record(stage, scores):
-            if weak_labels:
-                scores = {key: value for key, value in scores.items() if key != "acc"}
-            if options.check_finite and not all(math.isfinite(value) for value in scores.values()):
-                raise FloatingPointError(f"Non-finite {stage} metrics: {scores}")
-            epoch_metrics.update({f"{stage}/{key}": value for key, value in scores.items()})
-            metrics.update(
-                record_metrics(stage, scores, epoch=epoch, step=global_step, loggers=loggers)
-            )
+    callbacks = instantiate(cfg.get("callbacks"), _convert_="all") or {}
+    checkpoint = None if options.fast_dev_run else callbacks.get("model_checkpoint")
+    progress = callbacks.get("rich_progress_bar") if primary else None
+    run, loggers = run_metadata(cfg), []
+    run["data_sha256"] = cfg.data_sha256
+    if primary:
+        if cfg.snapshot and not options.fast_dev_run:
+            from source.utils.snapshot import save_snapshot
 
-            if progress:
-                progress.record(stage, scores)
-
-        if primary:
-            run = run_metadata(cfg)
-            if not fast:
-                run.update(save_snapshot(cfg, data, device, world_size()))
-            if loggers:
-                log_hyperparameters(cfg, model, loggers, run)
-            log.info("Run: %s", run["run_name"])
-
-        early = None if fast else find_callback(callbacks, EarlyStopping)
-        checkpoint = None if fast else find_callback(callbacks, ModelCheckpoint)
-        network = wrap_ddp(model, device, options.get("sync_batchnorm", False))
-        train_loader, val_loader = build_loaders(
-            cfg.data,
-            data,
-            rank=current_rank(),
-            world_size=world_size(),
-            overfit=options.get("overfit_batches"),
-        )
-        train_count = batch_count(train_loader, batch_limit(options, "train"))
-        accumulation = options.accumulate_grad_batches
-        validate_accumulation(accumulation)
-        if options.check_val_every_n_epoch < 1 or train_count < 1:
-            raise ValueError("Training and validation intervals must be positive")
-        average = build_average(model, cfg)
-        ema = average if cfg.ema else None
-        if options.compile:
-            model.compile()
-        optimizer = build_optimizer(cfg.optimizer, model)
-        scheduler = build_scheduler(
-            cfg.get("scheduler"), optimizer, math.ceil(train_count / accumulation)
-        )
-        step_updates = scheduler is not None and cfg.scheduler.get("interval") == "step"
-        monitor = cfg.metric.monitor.removeprefix("val/")
-        sign = direction(cfg.metric.mode)
-        scaler = torch.amp.GradScaler(device.type, enabled=dtype == torch.float16)
-        checkpoint_args = {
-            "model": model,
-            "optimizer": optimizer,
-            "scheduler": scheduler,
-            "scaler": scaler,
-            "data": data,
-            "early": early,
-            "monitor": cfg.metric.monitor,
-            "mode": cfg.metric.mode,
-            "device": device,
-            "average": average,
-            "signature": resume_signature(cfg, world_size()),
-        }
-        if path := cfg.get("ckpt_path"):
-            start, global_step, best_score = resume_checkpoint(
-                path, checkpoint=checkpoint, strict=cfg.strict_resume, **checkpoint_args
-            )
-        else:
-            start, global_step, best_score = 0, 0, None
-        if average is not None and average.n_averaged.item():
-            evaluation_model = average.module
-        summary = find_callback(callbacks, RichModelSummary)
-        if summary and primary:
+            run.update(save_snapshot(cfg, split, device, data_sha256=cfg.data_sha256))
+        if cfg.get("logger") and not options.fast_dev_run:
+            loggers = open_loggers(cfg, model, run, stack)
+        if summary := callbacks.get("model_summary"):
             summary.show(model)
-        interval = options.get("val_check_interval", 1.0)
-        if isinstance(interval, float) and interval > 1:
-            raise ValueError("Fractional val_check_interval must be in (0,1]")
-        if interval <= 0:
-            raise ValueError("val_check_interval must be positive")
-        if isinstance(interval, float):
-            interval = max(1, int(train_count * interval))
-        epoch = max(0, start - 1)
+        if progress:
+            stack.enter_context(progress.display(cfg.fold, parallel=concurrent))
 
-        def save_checkpoint(*, mid_epoch=False):
-            if not checkpoint:
-                return
-            rank_rng = (
-                collect_rng(device) if not mid_epoch and not checkpoint.save_weights_only else None
+    components = {
+        "model": model,
+        "optimizer": optimizer,
+        "scheduler": scheduler,
+        "average": build_average(model, cfg),
+        "scaler": torch.amp.GradScaler(device.type, enabled=dtype == torch.float16),
+        "early": callbacks.get("early_stopping"),
+        "device": device,
+        "data": split.metadata,
+    }
+    start, step, best, make_state = prepare_checkpoint(
+        cfg,
+        checkpoint,
+        run,
+        components,
+        world_size=accelerator.num_processes if accelerator else 1,
+    )
+    if progress:
+        progress.objective = cfg.objective
+        progress.monitor = cfg.metric.monitor.removeprefix("val/")
+    events = TrainingEvents(
+        monitor=cfg.metric.monitor,
+        mode=cfg.metric.mode,
+        early=components["early"],
+        progress=progress,
+        loggers=loggers,
+        check_finite=options.check_finite,
+        min_epochs=options.min_epochs,
+        step=step,
+        best=best,
+    )
+    return SimpleNamespace(
+        **components,
+        start=start,
+        checkpoint=checkpoint,
+        make_state=make_state,
+        net=net,
+        split=split,
+        train_loader=train_loader,
+        valid_loader=valid_loader,
+        count=count,
+        batch=batch,
+        events=events,
+    )
+
+
+def train_fold(
+    cfg, rows, device, stack, *, accelerator=None, concurrent=False, return_objects=True
+):
+    fold = setup_fold(cfg, rows, device, stack, accelerator=accelerator, concurrent=concurrent)
+    events = fold.events
+    checkpoint, progress = fold.checkpoint, events.progress
+    primary = not accelerator or accelerator.is_main_process
+    options = cfg.trainer
+    start = fold.start
+    epochs = 1 if options.fast_dev_run else options.max_epochs
+    if epochs <= start or options.check_val_every_n_epoch < 1:
+        raise ValueError("Check max_epochs and check_val_every_n_epoch")
+
+    accumulation = options.accumulate_grad_batches
+    interval = dataloader.batch_count(fold.count, options.val_check_interval)
+    interval = ceil(interval / accumulation) * accumulation
+
+    val_count = dataloader.batch_count(
+        len(fold.valid_loader), dataloader.batch_limit(options, "val")
+    )
+
+    def on_update():
+        events.step += 1
+        if cfg.ema:
+            fold.average.update_parameters(fold.model)
+        if cfg.get("scheduler") and cfg.scheduler.interval == "step":
+            step_scheduler(fold.scheduler, cfg.scheduler, events.metrics, False, events.step - 1)
+
+    def validate():
+        if not primary:
+            return runtime.share()
+        model = evaluation_model(fold.model, fold.average)
+        items = dataloader.batches(fold.valid_loader, val_count, progress, "val")
+        if cfg.aggregation == "none":
+            scores = engine.valid_one_epoch(model, items, **fold.batch)
+        else:
+            from source.engine.aggregation import validate_volumes
+
+            records = (
+                fold.split.train_records if options.overfit_batches else fold.split.valid_records
             )
-            if primary:
-                make_state = partial(
-                    checkpoint_state,
-                    epoch=epoch,
-                    global_step=global_step,
-                    best_score=best_score,
-                    run=run,
-                    rank_rng=rank_rng,
-                    **checkpoint_args,
-                )
-                checkpoint.save(
-                    epoch=epoch,
-                    step=global_step,
-                    metrics=epoch_metrics,
-                    default_root_dir=options.default_root_dir,
-                    validated=validate_epoch,
-                    mid_epoch=mid_epoch,
-                    make_state=make_state,
-                )
-
-        def score():
-            count = batch_count(val_loader, batch_limit(options, "val"))
-            started = perf_counter()
-            scores = engine.valid_one_epoch(
-                evaluation_model,
-                batches(val_loader, count, progress, "val"),
-                criterion,
-                device,
-                amp_dtype=dtype,
-                meter=meter,
-                return_predictions=grouped,
+            scores = validate_volumes(
+                model, items, records, cfg.aggregation, cfg.top_k, cfg.objective, **fold.batch
             )
-            if grouped:
-                scores, preds, _ = scores
-                volumes = validation_volumes(
-                    data.valid.records, preds, cfg.aggregation, cfg.top_k, distributed=True
-                )
-                scores.update(volume_metrics(volumes))
-                if weak_labels:
-                    scores.pop("acc", None)
-                if cfg.metric.monitor == "val/volume_auc" and "volume_auc" not in scores:
-                    raise ValueError(
-                        "Volume AUC requires both binary classes in the validation fold"
-                    )
-            if profile:
-                log.info("val took %.3f s", perf_counter() - started)
-            return scores
+        return runtime.share(scores) if accelerator else scores
 
-        def check_validation(*, mid_epoch):
-            nonlocal best_score
-            scores = score()
-            value = scores[monitor]
-            if best_score is None or sign * value > sign * best_score:
-                best_score = value
-            record("val", {**scores, f"{monitor}_best": best_score})
-            if mid_epoch:
-                save_checkpoint(mid_epoch=True)
-            if not early or (mid_epoch and early.check_on_train_epoch_end):
-                return False
-            return early.check(metrics) and epoch + 1 >= options.min_epochs
+    def check_batch(step):
+        if step < fold.count and step % interval == 0:
+            stop = events.on_validation(validate(), mid_epoch=True)
+            if checkpoint:
+                checkpoint.save_training(events, fold.make_state, accelerator, mid_epoch=True)
+            fold.net.train()
+            return stop
 
-        def after_update():
-            nonlocal global_step
-            global_step += 1
-            if ema is not None:
-                ema.update_parameters(model)
-            if step_updates:
-                scheduler.step_update(global_step)
+    for epoch in range(start, epochs):
+        started = perf_counter()
+        previous = checkpoint.improvements if checkpoint else 0
+        events.begin(epoch, epochs, fold.optimizer.param_groups[0]["lr"])
+        dataloader.set_loader_epoch(fold.train_loader, epoch)
+        due = options.fast_dev_run or (epoch + 1) % options.check_val_every_n_epoch == 0
 
-        def after_batch(step):
-            nonlocal should_stop
-            if step < train_count and step % interval == 0:
-                should_stop = check_validation(mid_epoch=True)
-                network.train()
-            return should_stop
+        train_scores = engine.train_one_epoch(
+            fold.net,
+            dataloader.batches(fold.train_loader, fold.count, events.progress, "train"),
+            optimizer=fold.optimizer,
+            accelerator=accelerator,
+            scaler=fold.scaler,
+            max_grad_norm=options.gradient_clip_val,
+            accumulate_grad_batches=accumulation,
+            check_finite=options.check_finite,
+            on_update=on_update,
+            on_batch_end=check_batch if due and interval < fold.count else None,
+            **fold.batch,
+        )
+        events.record("train", train_scores)
+        if cfg.swa and epoch + 1 >= cfg.swa_start:
+            update_swa(fold.average, fold.model, fold.train_loader, fold.count, device)
+        if due and not events.stopped:
+            events.on_validation(validate(), mid_epoch=False)
+        if cfg.get("scheduler") and cfg.scheduler.interval == "epoch":
+            step_scheduler(fold.scheduler, cfg.scheduler, events.metrics, events.validated, epoch)
+        if checkpoint:
+            checkpoint.save_training(events, fold.make_state, accelerator)
+        elapsed = perf_counter() - started
+        if progress:
+            progress.end_epoch(elapsed, checkpoint and checkpoint.improvements > previous)
+        if options.get("profiler"):
+            logging.getLogger(__name__).info("Epoch %d took %.3f s", epoch, elapsed)
+        if events.stopped:
+            break
 
-        epochs = 1 if fast else options.max_epochs
-        for epoch in range(start, epochs):
-            epoch_metrics.clear()
-            if progress:
-                progress.begin_epoch(epoch, epochs, optimizer.param_groups[0]["lr"])
-                previous_best = checkpoint.improvements if checkpoint else 0
-            set_loader_epoch(train_loader, epoch)
-            set_loader_epoch(val_loader, epoch)
-            started = perf_counter()
-            should_stop = False
-            validate_epoch = (epoch + 1) % options.check_val_every_n_epoch == 0
-            mid_epoch = validate_epoch and interval < train_count
-            if mid_epoch and interval % accumulation:
-                raise ValueError("val_check_interval must align with accumulation windows")
-            scores = engine.train_one_epoch(
-                network,
-                batches(train_loader, train_count, progress, "train"),
-                criterion,
-                optimizer,
-                device,
-                scaler=scaler,
-                amp_dtype=dtype,
-                meter=meter,
-                check_finite=options.check_finite,
-                accumulate_grad_batches=accumulation,
-                on_update=after_update,
-                max_grad_norm=options.get("gradient_clip_val"),
-                on_batch_end=after_batch if mid_epoch else None,
-            )
-            if cfg.swa and epoch + 1 >= cfg.swa_start and not should_stop:
-                update_swa(average, model, train_loader, train_count, device)
-                evaluation_model = average.module
-            record("train", scores)
-            if validate_epoch and not should_stop:
-                should_stop = check_validation(mid_epoch=False)
-            step_scheduler(scheduler, cfg.get("scheduler"), metrics, validate_epoch, epoch)
-            save_checkpoint()
-            if progress:
-                progress.end_epoch(
-                    perf_counter() - started,
-                    checkpoint and checkpoint.improvements > previous_best,
-                )
-            if profile:
-                log.info("Epoch %d took %.3f s", epoch, perf_counter() - started)
-            if should_stop:
-                break
+    path = checkpoint.inference_path() if checkpoint and primary else None
+    if progress and path:
+        progress.show_checkpoint(path)
+    oof_path = None
+    if cfg.oof and not options.fast_dev_run and primary:
+        from source.engine.oof import generate_oof
 
-        path = checkpoint.best_model_path if checkpoint else None
-        if progress and path:
-            progress.show_checkpoint(path)
-        fallback_path = None
-        if not path and checkpoint and checkpoint.save_last and primary:
-            folder = Path(checkpoint.dirpath or Path(options.default_root_dir) / "checkpoints")
-            last = folder / "last.ckpt"
-            if last.is_file():
-                fallback_path = str(last.resolve())
-        if not path and evaluation_model is not model:
-            model.load_state_dict(evaluation_model.state_dict())
-        if cfg.oof and primary and not fast:
-            if path:
-                load_weights(model, path)
-            else:
-                log.warning("No best checkpoint; computing OOF from final weights")
-            oof_scores = save_oof(
-                model,
-                oof_loader(cfg.data, data, train_loader.batch_size),
-                device,
-                criterion=criterion,
-                meter=meter,
-                amp_dtype=dtype,
-                fold=cfg.fold,
-                aggregation=cfg.aggregation,
-                top_k=cfg.top_k,
-                path=Path(cfg.paths.output_dir) / "oof.csv",
-            )
-            record("oof", oof_scores)
-        return metrics, {
-            "cfg": cfg,
-            "model": model,
-            "split": data,
-            "callbacks": callbacks,
-            "logger": loggers,
-            "device": device,
-            "criterion": criterion,
-            "optimizer": optimizer,
-            "scheduler": scheduler,
-            "best_model_path": path,
-            "inference_path": path or fallback_path,
-            "epoch": epoch,
-            "global_step": global_step,
-        }
+        model = evaluation_model(fold.model, fold.average)
+        if path:
+            load_weights(model, path)
+        scores, oof_path = generate_oof(
+            model,
+            dataloader.build_loader(fold.split.valid, cfg.data),
+            fold.split.valid_records,
+            fold=cfg.fold,
+            output_dir=cfg.paths.output_dir,
+            aggregation=cfg.aggregation,
+            top_k=cfg.top_k,
+            objective=cfg.objective,
+            **fold.batch,
+        )
+        events.record("oof", scores)
+
+    result = {
+        "metrics": events.metrics,
+        "best_model_path": checkpoint.best_model_path if checkpoint else None,
+        "inference_path": path,
+        "oof_path": oof_path,
+    }
+    if return_objects:
+        result.update(
+            cfg=cfg,
+            model=fold.model,
+            scheduler=fold.scheduler,
+            criterion=fold.batch["criterion"],
+            split=fold.split,
+            global_step=events.step,
+        )
+    return result
 
 
-@partial(distributed_cli, worker=train)
-@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="train.yaml")
-def main(cfg: DictConfig) -> float | None:
-    if cfg.output_policy not in ("error", "overwrite"):
-        raise ValueError("output_policy must be error or overwrite")
-    if cfg.output_policy == "error":
-        root = Path(cfg.paths.output_dir)
-        for pattern in (
-            "run.json",
-            "fold_*/run.json",
-            "checkpoints/*.ckpt",
-            "fold_*/checkpoints/*.ckpt",
-            "checkpoints.json",
-            "fold.csv",
-            "fold_*/fold.csv",
-            "evaluation.json",
-            "oof.csv",
-            "csv/metrics.csv",
-            "repro/*.zip",
-            "fold_*/repro/*.zip",
-        ):
-            if next(root.glob(pattern), None):
-                raise FileExistsError(
-                    f"Existing experiment: {root}. Use a new hydra.run.dir or output_policy=overwrite"
-                )
-    extras(cfg)
-    metrics, _ = launch(cfg, train)
-    metric = cfg.get("optimized_metric")
-    return metrics[metric].item() if metric else None
+@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="train_job")
+def main(cfg: DictConfig):
+    train(cfg)
 
+
+main = runtime.training_cli(main, worker=train_fold)
 
 if __name__ == "__main__":
     main()

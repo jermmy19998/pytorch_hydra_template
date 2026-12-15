@@ -6,7 +6,7 @@ help:  ## Show help
 	@grep -E '^[.a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "%-16s %s\n", $$1, $$2}'
 
 install: ## Install the project and development dependencies
-	$(PYTHON) -m pip install -e '.[dev,search]'
+	$(PYTHON) -m pip install -e '.[dev]'
 
 clean: ## Remove only project caches and build artifacts
 	rm -rf -- build dist .pytest_cache .ruff_cache .coverage

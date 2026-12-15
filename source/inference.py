@@ -9,10 +9,7 @@ from pathlib import Path
 import hydra
 import rootutils
 import torch
-from omegaconf import DictConfig, ListConfig
-from PIL import Image
-from torch.utils.data import DataLoader, Dataset
-from torchvision.datasets import MNIST
+from omegaconf import DictConfig, ListConfig, OmegaConf
 from torchvision.datasets.folder import IMG_EXTENSIONS
 
 if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
@@ -22,39 +19,34 @@ else:
 
 from hydra.utils import call as initialize
 
-from configs import CONFIG_DIR
+from configs import CONFIG_DIR, PRESETS, TRANSFORMS
 from source import engine
-from source.dataset.dataset import FoldDataset
-from source.dataset.io import check_groups, digest, fold_id, read_rows
-from source.dataset.transforms import mnist_transforms
-from source.engine.aggregation import aggregate
+from source.dataset.dataset import dataset_constructor
+from source.dataset.io import (
+    check_groups,
+    fold_id,
+    read_evaluation,
+    read_rows,
+    write_predictions,
+    write_volumes,
+)
+from source.dataset.transforms import grayscale_transforms, valid_transform
 from source.engine.checkpoint import load_weights
-from source.engine.distributed import build_device
-from source.oof import write_predictions, write_volumes
-from source.utils.runtime import amp_dtype_for
+from source.utils.runtime import amp_dtype_for, build_device, build_model
 
 log = logging.getLogger(__name__)
 
 
-class InferenceImages(Dataset):
-    """No class directories or labels required. Relative paths are stable IDs."""
-
-    def __init__(self, directory, transforms=None):
-        self.root = Path(directory)
-        self.files = sorted(
-            p for p in self.root.rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXTENSIONS
-        )
-        if not self.files:
-            raise ValueError(f"No supported images under {self.root}")
-        self.ids = [p.relative_to(self.root).as_posix() for p in self.files]
-        self.transform = mnist_transforms(transforms)
-
-    def __len__(self):
-        return len(self.files)
-
-    def __getitem__(self, index):
-        with Image.open(self.files[index]) as image:
-            return self.transform(image.convert("L").resize((28, 28)))
+def directory_rows(directory):
+    root = Path(directory)
+    rows = {}
+    for path in sorted(root.rglob("*")):
+        if path.suffix.lower() in IMG_EXTENSIONS and path.is_file():
+            key = path.relative_to(root).as_posix()
+            rows[key] = {"sample_id": key, "filepath": str(path)}
+    if not rows:
+        raise ValueError(f"No supported images under {root}")
+    return rows
 
 
 @torch.inference_mode()
@@ -88,7 +80,8 @@ def _checkpoint_index(root):
         return {fold_id(row["fold"]): row["checkpoint"] for row in csv.DictReader(file)}
 
 
-def checkpoint_paths(cfg):
+def resolve_checkpoints(cfg):
+    settings = {}
     sources = (cfg.get("ckpt_path"), cfg.get("ckpt_paths"), cfg.get("cv_dir"))
     if sum(value is not None for value in sources) != 1:
         raise ValueError("Set exactly one of ckpt_path, ckpt_paths or cv_dir")
@@ -96,19 +89,9 @@ def checkpoint_paths(cfg):
     if cfg.get("cv_dir") is not None:
         root = Path(cfg.cv_dir)
         available = _checkpoint_index(root)
-        manifest = root / "fold.csv"
-        settings = root / "evaluation.json"
-        if settings.is_file() and not manifest.is_file():
-            raise ValueError("Missing saved fold.csv")
-        if manifest.exists():
-            table = read_rows(manifest)
-            if settings.is_file():
-                expected = json.loads(settings.read_text())["fold_sha256"]
-                if digest(table) != expected:
-                    raise ValueError("fold.csv has changed since training")
-            known = {r["fold"] for r in table.values()}
-            if not known.issuperset(available):
-                raise ValueError("Checkpoint index disagrees with fold.csv")
+        settings, table = read_evaluation(root)
+        if table and not {r["fold"] for r in table.values()}.issuperset(available):
+            raise ValueError("Checkpoint index disagrees with fold.csv")
         if folds is None:
             folds = list(available)
         if (
@@ -131,60 +114,96 @@ def checkpoint_paths(cfg):
     paths = [Path(p).resolve(strict=True) for p in paths]
     if len(set(paths)) != len(paths):
         raise ValueError("Duplicate checkpoint paths")
-    return paths
+    return paths, settings
 
 
-def inference(cfg: DictConfig):
-    if int(os.environ.get("WORLD_SIZE", "1")) > 1 or cfg.trainer.get("strategy") == "ddp":
-        raise ValueError("Use a single process for inference, not torchrun")
-    paths = checkpoint_paths(cfg)
-    settings = {}
-    if cfg.get("cv_dir") and (Path(cfg.cv_dir) / "evaluation.json").is_file():
-        settings = json.loads((Path(cfg.cv_dir) / "evaluation.json").read_text())
-    if settings.get("task", "classification") != "classification":
-        raise ValueError("Expected a classification run")
-    input_csv = cfg.get("input_csv")
-    transforms = settings.get("transforms", cfg.get("transforms"))
-    method = cfg.get("aggregation", "auto")
-    if method == "auto":
-        method = settings.get("aggregation", "none")
-    if settings.get("input_type", "2d") != "2d" and not input_csv:
+def prediction_data(cfg, settings):
+    rows = None
+    input_csv, input_dir = cfg.get("input_csv"), cfg.get("input_dir")
+    data = cfg.get("data") or OmegaConf.create(PRESETS["data"])
+    transforms = cfg.get("transforms", TRANSFORMS)
+    kind = settings.get("input_type", data.input_type)
+    saved = settings.get("transforms")
+    if saved:
+        keys = ["valid"]
+        if kind != "3d":
+            keys.append("rgb" if kind == "rgb" else "grayscale")
+        for key in keys:
+            if saved.get(key) != transforms[key]:
+                raise ValueError(f"Match transforms.{key} to the training configuration")
+    if not input_csv and (kind not in ("2d", "rgb") or (kind == "rgb" and not input_dir)):
         raise ValueError("Provide input_csv to preserve the training input type")
-    if method != "none" and not input_csv:
-        raise ValueError("Volume aggregation requires input_csv or aggregation=none")
-    if input_csv:
-        if cfg.input_dir:
+    if input_csv or input_dir:
+        if input_csv and input_dir:
             raise ValueError("Choose input_dir or input_csv")
-        rows = read_rows(input_csv, cfg.data.columns, require_fold=False, root=cfg.data.image_root)
-        if all("fold" in row for row in rows.values()):
-            check_groups(rows)
-        cfg.data.input_type = settings.get("input_type", cfg.data.input_type)
-        cfg.data.image_size = settings.get("image_size", cfg.data.image_size)
-        cfg.data.transforms = transforms
-        dataset = FoldDataset(rows, cfg.data, predict=True)
+        if input_csv:
+            rows = read_rows(input_csv, data.columns, require_fold=False, root=data.image_root)
+            if all("fold" in row for row in rows.values()):
+                check_groups(rows)
+        else:
+            rows = directory_rows(input_dir)
+        data = data.copy()
+        data.input_type = kind
+        data.image_size = settings.get("image_size", data.image_size)
+        data.transforms = transforms
+        make_dataset = dataset_constructor(data, rows, predict=True)
+        dataset = make_dataset(rows, predict=True, transform=valid_transform(transforms))
         ids = list(rows)
-    elif cfg.input_dir is not None:
-        dataset = InferenceImages(cfg.input_dir, transforms)
-        ids = dataset.ids
     else:
-        dataset = MNIST(
-            cfg.paths.data_dir, train=False, transform=mnist_transforms(transforms), download=True
+        dataset = initialize(data.indexed_dataset, _partial_=True)(
+            cfg.paths.data_dir,
+            train=False,
+            transform=grayscale_transforms(transforms, predict=True),
+            download=True,
         )
         ids = range(len(dataset))
-    loader = DataLoader(
+    make_loader = initialize(data.loader, _partial_=True)
+    loader = make_loader(
         dataset,
         batch_size=cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
     )
+    return loader, ids, rows
+
+
+def inference(cfg: DictConfig):
+    paths, settings = resolve_checkpoints(cfg)
+    input_csv = cfg.get("input_csv")
+    method = cfg.get("aggregation", "auto")
+    if method == "auto":
+        method = settings.get("aggregation", "none")
+    if method != "none" and not input_csv:
+        raise ValueError("Volume aggregation requires input_csv or aggregation=none")
+    output = Path(cfg.output_file)
+    destinations = [output]
+    if method != "none":
+        destinations.append(output.with_name(output.stem + "_volume.csv"))
+    inputs = [*paths]
+    if input_csv:
+        inputs.append(Path(input_csv))
+    if cfg.get("cv_dir"):
+        inputs.extend(
+            Path(cfg.cv_dir) / name
+            for name in ("fold.csv", "oof.csv", "evaluation.json", "checkpoints.json")
+        )
+    for dest in destinations:
+        if dest.is_symlink() or any(
+            dest.resolve() == src.resolve()
+            or (dest.exists() and src.exists() and dest.samefile(src))
+            for src in inputs
+        ):
+            raise FileExistsError(f"Refusing to overwrite an input: {dest}")
+    loader, ids, rows = prediction_data(cfg, settings)
     device = build_device(cfg.trainer)
-    model = initialize(cfg.model).to(device)
+    model = build_model(cfg.model, restore=True).to(device)
     dtype = amp_dtype_for(device, cfg.trainer.get("precision", 32))
     probabilities = ensemble(model, loader, paths, device, dtype)
     if method != "none":
         k = cfg.get("top_k") if cfg.get("top_k") is not None else settings.get("top_k", 5)
+        from source.engine.aggregation import aggregate
+
         volumes = aggregate(rows.values(), probabilities.tolist(), method, k, labeled=False)
-        output = Path(cfg.output_file)
         output.parent.mkdir(parents=True, exist_ok=True)
         write_volumes(output.with_name(output.stem + "_volume.csv"), volumes)
     write_predictions(cfg.output_file, ids, probabilities)

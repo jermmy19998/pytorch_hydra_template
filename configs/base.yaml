@@ -1,159 +1,138 @@
-# Daily settings live in train.yaml. These are the shared classification defaults.
+paths:
+  root_dir: "${oc.env:PROJECT_ROOT,.}"
+  data_dir: "${paths.root_dir}/data"
+  log_dir: "${paths.root_dir}/logs"
+  output_dir: "${hydra:runtime.output_dir}"
+
+extras:
+  ignore_warnings: false
+  enforce_tags: false
+  print_config: true
+
+runtime:
+  task_name: train
+  tags: []
+  ckpt_path: null
+  strict_resume: true
+  hash_files: false
+  snapshot: true
+  output_policy: error
+  objective: loss
+  oof: true
+  aggregation: none
+  top_k: 5
+  ema: false
+  ema_decay: 0.999
+  swa: false
+  swa_start: 1
+
+data:
+  data_dir: "${paths.data_dir}"
+  fold_csv: auto
+  image_root: null
+  input_type: 2d
+  image_size: 28
+  columns:
+    sample_id: null
+    filepath: null
+    fold: null
+    target: null
+    group_id: null
+    volume_id: null
+    slice_id: null
+    volume_target: null
+    weight: null
+  batch_size: "${batch_size}"
+  num_workers: "${workers}"
+  pin_memory: false
+  transforms: "${transforms}"
+  dataset:
+    _target_: source.dataset.dataset.FoldDataset
+  indexed_dataset:
+    _target_: torchvision.datasets.MNIST
+  loader:
+    _target_: torch.utils.data.DataLoader
+
 groups:
-  # Input and network
-  data:
-    mnist:
-      data_dir: ${paths.data_dir}
-      fold_csv: auto
-      image_root: null
-      input_type: 2d
-      image_size: 28
-      transforms: ${transforms}
-      batch_size: ${batch_size}
-      num_workers: ${oc.select:workers,0}
-      pin_memory: false
-      seed: ${oc.select:seed,null}
-      columns: &columns
-        sample_id: null
-        filepath: null
-        target: null
-        fold: null
-        group_id: null
-        weight: null
-        volume_id: null
-        slice_id: null
-        volume_target: null
+  logger:
+    csv:
+      csv:
+        _target_: source.engine.loggers.CSVLogger
+        save_dir: "${paths.output_dir}"
+        name: csv
+        prefix: ""
 
-  model:
-    mnist:
-      _target_: source.models.model.MNISTModule
-      net:
-        _target_: source.models.components.simple_dense_net.SimpleDenseNet
-        input_size: 784
-        lin1_size: 64
-        lin2_size: 128
-        lin3_size: 64
-        output_size: ${oc.select:num_classes,10}
-    volume:
-      _target_: source.models.model.MNISTModule
-      net:
-        _target_: source.models.model.VolumeClassifier
-        output_size: 2
+    swanlab:
+      swanlab:
+        _target_: source.engine.loggers.SwanLabLogger
+        project: torch-hydra-template
+        mode: offline
+        name: null
+        workspace: null
+        log_dir: "${paths.output_dir}/swanlog"
+        tags: "${tags}"
+        job_type: "${task_name}"
 
-  # Loss and checkpoint selection
-  loss:
-    cross_entropy: {_target_: torch.nn.CrossEntropyLoss, label_smoothing: 0.0}
-  metric:
-    accuracy:
-      monitor: val/acc
-      mode: max
-      meter: &meter {_target_: source.engine.metrics.ClassificationMetrics, _partial_: true}
-    loss:        {monitor: val/loss, mode: min, meter: *meter}
-    volume_acc:  {monitor: val/volume_acc, mode: max, meter: *meter}
-    volume_auc:  {monitor: val/volume_auc, mode: max, meter: *meter}
-    volume_loss: {monitor: val/volume_loss, mode: min, meter: *meter}
+    wandb:
+      wandb:
+        _target_: source.engine.loggers.WandbLogger
+        project: torch-hydra-template
+        save_dir: "${paths.output_dir}"
+        offline: false
+        id: null
+        group: ""
+        tags: "${tags}"
+        job_type: "${task_name}"
 
-  # Optimization
-  optimizer:
-    adam:
-      _target_: torch.optim.Adam
-      lr: ${lr}
-      weight_decay: 0.0
-    adamw:
-      _target_: torch.optim.AdamW
-      lr: ${lr}
-      weight_decay: 0.01
-  scheduler:
-    cosine:
-      _target_: timm.scheduler.cosine_lr.CosineLRScheduler
-      T_max: ${trainer.max_epochs}
-      warmup_epochs: 0
-      warmup_lr: 1.0e-06
-      min_lr: 0.0
-      interval: epoch
-    plateau:
-      _target_: timm.scheduler.plateau_lr.PlateauLRScheduler
-      monitor: val/loss
-      mode: min
-      factor: 0.1
-      patience: 10
-      warmup_epochs: 0
-      warmup_lr: 1.0e-06
-      min_lr: 0.0
-      interval: epoch
+  experiment:
+    example:
+      lr: 0.0005
+      epochs: 2
+      batch_size: 32
 
-  # Execution: device presets inherit the same training options.
-  trainer:
-    default:
-      default_root_dir: ${paths.output_dir}
-      min_epochs: 1
-      max_epochs: ${oc.select:epochs,10}
-      compile: false
-      accelerator: cpu
-      devices: 1
-      check_val_every_n_epoch: 1
-      deterministic: false
-      benchmark: false
-      strategy: auto
-      sync_batchnorm: false
-      precision: 32
-      gradient_clip_val: null
-      accumulate_grad_batches: 1
-      check_finite: true
-      val_check_interval: 1.0
-      limit_train_batches: 1.0
-      limit_val_batches: 1.0
-      overfit_batches: 0
-      fast_dev_run: false
-      detect_anomaly: false
-      profiler: null
-    cpu: {defaults: [default], accelerator: cpu}
-    gpu: {defaults: [default], accelerator: gpu}
-    mps: {defaults: [default], accelerator: mps}
-    ddp: {defaults: [gpu], strategy: ddp, devices: auto, sync_batchnorm: true}
-    ddp_sim: {defaults: [cpu], strategy: ddp, devices: auto}
-
-# Standalone commands
 gen_fold:
-  defaults:
-  - _self_
-  - override hydra/job_logging: disabled
   input: null
+  output: null
   images: null
-  data_dir: data
-  output: null  # fold.csv beside the input CSV, otherwise under data_dir
-  columns: *columns
+  data_dir: "${oc.env:PROJECT_ROOT,.}/data"
+  indexed_dataset:
+    _target_: torchvision.datasets.MNIST
+  columns:
+    sample_id: null
+    filepath: null
+    fold: null
+    target: null
+    group_id: null
+    volume_id: null
+    slice_id: null
+    volume_target: null
+    weight: null
   strategy: auto
   num_folds: 5
-  seed: 42
   overwrite: false
-  hydra:
-    run:
-      dir: .
-    output_subdir: null
 
-inference:
-  defaults: [_self_, data: mnist, model: mnist, trainer: default, paths: default, hydra: default]
-  task_name: inference
-  input_csv: null
-  aggregation: auto
-  top_k: null
-  cv_dir: null
-  folds: null
-  ckpt_path: null
-  ckpt_paths: null
-  input_dir: null
-  batch_size: 128
-  num_workers: 0
-  output_file: ${paths.output_dir}/predictions.csv
+export:
+  defaults:
+    - model: default
+    - _self_
   num_classes: 10
+  config: null
+  checkpoint: ???
+  output: model.onnx
+  shape:
+    - 1
+    - 28
+    - 28
 
 analyze:
-  defaults: [paths: default, hydra: default, _self_]
+  defaults:
+    - paths: default
+    - _self_
+    - hydra: default
   task_name: analyze
-  mode: errors
   cv_dir: null
   fold: null
   level: sample
+  mode: errors
   launch: true
   port: 5151

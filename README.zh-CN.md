@@ -7,13 +7,12 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
 [![Hydra](https://img.shields.io/badge/Config-Hydra_1.3-89B8CD)](https://hydra.cc/)
-[![DDP](https://img.shields.io/badge/DDP-torchrun-EE4C2C)](source/engine/distributed.py)
 [![Ruff](https://img.shields.io/badge/Code_style-Ruff-261230?logo=ruff)](https://docs.astral.sh/ruff/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-FAB040?logo=pre-commit)](.pre-commit-config.yaml)
 <br>
 
-<a href="configs/advanced.yaml"><img src="docs/assets/wandb.svg" height="36" alt="Weights &amp; Biases"></a>&nbsp;&nbsp;
-<a href="configs/advanced.yaml"><img src="docs/assets/swanlab.svg" height="36" alt="SwanLab"></a>&nbsp;&nbsp;
+<a href="configs/base.yaml"><img src="docs/assets/wandb.svg" height="36" alt="Weights &amp; Biases"></a>&nbsp;&nbsp;
+<a href="configs/base.yaml"><img src="docs/assets/swanlab.svg" height="36" alt="SwanLab"></a>&nbsp;&nbsp;
 <a href="configs/base.yaml"><img src="docs/assets/fiftyone.png" height="36" alt="FiftyOne"></a>
 
 [![Tests](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/jermmy19998/pytorch_hydra_template/actions/workflows/test.yml)
@@ -29,12 +28,9 @@
 
 ## 用 AI 完成新任务
 
-1. 填写[中文任务说明](TASK.zh-CN.md)或[英文任务说明](TASK.md)，**只选一份**。写明数据格式、已有划分、交付物、验收条件和运行预算。
-2. 在编程助手中打开本仓库，或提供仓库副本和已填写的任务说明。确保助手能访问必要的脱敏样本。下面以中文版为例：
-
-   > 请按 `docs/PROMPT.md` 的中文提示词，在本仓库内完成 `TASK.zh-CN.md` 的任务。优先复用现有配置和代码，只做必要改动。需要修改受保护文件时先征得我同意。直接实施并逐项验证，交付运行命令、结果和未验证项。
-
-3. 对照验收条件检查结果和代码差异。下次换任务只需更新选定的任务说明，[提示词和修改权限](docs/PROMPT.md#chinese)可以复用。
+1. 选择[中文提示词](prompt_CN.md)或[英文提示词](prompt_EN.md)，用相同语言描述数据格式、已有划分、交付物、验收条件和运行预算。可以直接发送任务说明，也可以自行创建 `TASK.zh-CN.md` 或 `TASK.md`。
+2. 在编程助手中打开本仓库，提供必要的脱敏样本，请助手按所选提示词完成任务并逐项验证。
+3. 对照验收条件检查代码差异、运行结果和未验证项。
 
 ## 快速开始
 
@@ -50,7 +46,7 @@ cd pytorch_hydra_template
 ```bash
 uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-uv pip install -e '.[dev,search]'
+uv pip install -e '.[dev]'
 ```
 
 <details>
@@ -82,15 +78,25 @@ cat "$run/fold_1/checkpoints/best.json"
 | 文件 | 修改位置 |
 |---|---|
 | [dataset.py](source/dataset/dataset.py) | 在 `FoldDataset.read()` 读取图像，`target()` 读取整数标签。 |
-| [loss.py](source/engine/loss.py) | `build_loss()` 返回损失函数。 |
-| [metrics.py](source/engine/metrics.py) | `build_meter()` 返回指标构造函数。指标实现 `update(loss, outputs, targets)` 和 `compute(sync_dist=True)`。 |
+| [train.yaml](configs/train.yaml) | 在 `groups.loss` 和 `groups.metric` 下为需要的损失和 TorchMetrics 指标设置 `_target_`。 |
+| [oof.py](source/engine/oof.py) | 按验证清单顺序保存折外预测，检查重复、缺失样本并合并各折。 |
 | [engine.py](source/engine/engine.py) | 训练和验证共用 `forward_batch()`，推理也复用 `model_output()` 和 `predictions_from_logits()`。 |
 
-OOF 直接调用 `valid_one_epoch()`。如果 `compute()` 返回 `error_rate`，命令行加 `metric.monitor=val/error_rate metric.mode=min` 即可按最低错误率保存最佳权重。
+自定义 `data.dataset._target_` 接收以样本 ID 为键、保持 CSV 顺序的映射 `rows` 和 `transform`，推理时还会传入 `predict=True`。验证集和推理集须保持清单顺序。目录推理支持灰度和 RGB 图片。
+
+训练、验证和 OOF 共用同一组指标配置，分别累计。训练中的验证受 `trainer.limit_val_batches` 和 `trainer.overfit_batches` 控制。OOF 在每折训练结束后覆盖整个验证折，设置 `oof=false` 仍会正常验证。默认按样本数加权计算损失。下面的命令保留准确率，增加宏平均 F1，并按 F1 选择最佳权重。
+
+```bash
+python source/train.py fold=1 '+metric.metrics.f1={_target_:torchmetrics.classification.MulticlassF1Score,num_classes:10,average:macro}' metric.monitor=val/f1
+```
 
 ## 数据与训练
 
-日常只改 [train.yaml](configs/train.yaml) 的超参数和增强。[base.yaml](configs/base.yaml) 定义数据、模型、优化器和各命令默认值。[advanced.yaml](configs/advanced.yaml) 管理日志、保存策略和调参。命令行覆盖只对本次运行生效。
+在 [train.yaml](configs/train.yaml) 中设置超参数和增强，在 `groups` 下编辑模型、训练器、优化器、调度器、损失、指标和回调，用 `defaults` 选择各组的默认项。[base.yaml](configs/base.yaml) 保留数据、路径、运行选项、日志和实验预设。推理参数放在 [inference.yaml](configs/inference.yaml)。[configs/__init__.py](configs/__init__.py) 负责注册预设并统一设置 Hydra 输出目录和日志。命令行覆盖只对本次运行生效。
+
+`python source/train.py` 默认使用 Hydra 注册的 `train_job`，只加载选中的预设。在 Python 中使用 `hydra.compose(config_name="train_job")` 获取相同的配置。
+
+Hydra 直接调用 `timm.create_model`，通过 `model.model_name=resnet18` 切换网络。默认使用单通道，不下载预训练权重。旧全连接模型使用 `model=dense`。推理和导出需要匹配训练时的模型配置，导出也可指定 `config=/path/to/resolved.yaml`。
 
 **已有分折表就直接传 `data.fold_csv=路径`**，训练不会重新分折。新划分从 1 开始，已有的 `0`、`03`、`valid` 等编号原样保留。固定划分为 `train` 和 `valid` 时，只跑 `fold=valid`。
 
@@ -116,7 +122,7 @@ id,image,label,fold
 列名映射只用于读取，因此训练时也要传同样的映射。`group` 保持关联样本同折，`kfold` 随机划分，`keep` 沿用已有折号。只有显式指定 `overwrite=true` 才能替换已有输出。
 
 ```bash
-python source/gen_fold.py input=data/train.csv columns.sample_id=id columns.filepath=image columns.target=label num_folds=5 seed=42
+python source/gen_fold.py input=data/train.csv columns.sample_id=id columns.filepath=image columns.target=label num_folds=5
 python source/train.py data.fold_csv=data/fold.csv data.columns.sample_id=id data.columns.filepath=image data.columns.target=label num_classes=2 fold=all
 ```
 
@@ -125,12 +131,15 @@ python source/train.py data.fold_csv=data/fold.csv data.columns.sample_id=id dat
 <details>
 <summary>多卡训练、学习率调度与实验记录</summary>
 
-`parallel=true` 让每张可见 GPU 独立训练一折；`torchrun` 让多张 GPU 合作训练同一折。两者不能混用。DDP 的全局批大小须能被进程数整除。
+每张可见 GPU 同时只训练一折，按指定顺序轮流分配。两卡五折时，GPU 0 依次训练第 1、3、5 折，GPU 1 依次训练第 2、4 折。每折独立使用完整的 batch size，单独保存权重。
 
+Hugging Face Accelerate DDP 让多张 GPU 共同训练同一折，多折按顺序进行。全局 batch size 需能被 GPU 数整除。主进程负责验证、保存权重和 OOF。用 `trainer.precision` 设置混合精度。
 ```bash
 folds=data/demo/fold.csv
-CUDA_VISIBLE_DEVICES=0,1 python source/train.py data.fold_csv=$folds fold=1,3 parallel=true
-torchrun --standalone --nproc-per-node=2 source/train.py data.fold_csv=$folds trainer=ddp fold=all
+CUDA_VISIBLE_DEVICES=0,1 accelerate launch --multi_gpu --num_processes 2 source/train.py trainer=gpu data.fold_csv=$folds fold=1 batch_size=128
+CUDA_VISIBLE_DEVICES=0 python source/train.py data.fold_csv=$folds fold=all
+CUDA_VISIBLE_DEVICES=0,1 python source/train.py data.fold_csv=$folds fold=1,2
+CUDA_VISIBLE_DEVICES=0,1 python source/train.py data.fold_csv=$folds fold=all
 python -m pip install -e '.[swanlab]'
 python source/train.py data.fold_csv=$folds fold=1 logger=csv,swanlab scheduler=cosine scheduler.warmup_epochs=2 trainer.accumulate_grad_batches=4 ema=true
 ```
@@ -143,7 +152,7 @@ python source/train.py data.fold_csv=$folds fold=1 logger=csv,swanlab scheduler=
 切片分类时，同一 `volume_id` 必须在同一折，并提供 `slice_id` 和 `volume_target`。原生 3D 分类按 `[D,H,W]` 整卷读取，每卷一行。NIfTI 需要安装 `.[volumes]`。
 
 ```bash
-python source/train.py data.fold_csv=data/slices.csv data.input_type=2.5d model.net.input_size=2352 num_classes=2 aggregation=mean metric=volume_acc
+python source/train.py data.fold_csv=data/slices.csv data.input_type=2.5d model.in_chans=3 num_classes=2 aggregation=mean metric=volume_acc
 python source/train.py data.fold_csv=data/volumes.csv model=volume data.input_type=3d 'data.image_size=[32,64,64]'
 ```
 
@@ -151,7 +160,9 @@ python source/train.py data.fold_csv=data/volumes.csv model=volume data.input_ty
 
 ## 推理与错误分析
 
-推理默认使用 MNIST 测试集。自有图片请传 `input_csv`，模型和 `num_classes` 保持与训练一致。FiftyOne 默认按置信度从高到低展示错分样本。`mode=all` 查看全部样本，`launch=false` 仅打印指标和前 10 个样本 ID，`level=volume` 用中间切片展示整卷分类结果。
+推理默认使用 MNIST 测试集。自有图片可传 `input_dir` 或 `input_csv`，模型和 `num_classes` 保持与训练一致。使用 `cv_dir` 时，推理从 `checkpoints.json` 选择权重，无需先生成 OOF。
+
+FiftyOne 默认按置信度从高到低展示错分样本。`mode=all` 查看全部样本，`launch=false` 仅打印指标和前 10 个样本 ID，`level=volume` 用中间切片展示整卷分类结果。
 
 ```bash
 python source/inference.py cv_dir="$run" output_file="$run/predictions.csv"
@@ -179,7 +190,7 @@ python source/inference.py cv_dir=logs/cv input_csv=data/unseen.csv num_classes=
 fold="$run/fold_1"
 python source/train.py fold=1 data.fold_csv="$run/fold.csv" ckpt_path="$fold/checkpoints/last.ckpt" epochs=3 trainer=cpu
 python -m pip install -e '.[onnx]'
-python source/export_onnx.py "$fold/checkpoints/best.ckpt" model.onnx --shape 1 28 28
+python source/export_onnx.py checkpoint="$fold/checkpoints/best.ckpt" output=model.onnx 'shape=[1,28,28]'
 archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$fold/run.json")
 work=$(mktemp -d)
 python -m zipfile -e "$archive" "$work"
@@ -206,9 +217,8 @@ python source/export_onnx.py --help
 <summary>配置预设</summary>
 
 ```text
-  data                  mnist (default)
-  model                 mnist (default) | volume (3D)
-  trainer               default | cpu | gpu | mps | ddp (CUDA) | ddp_sim (CPU DDP)
+  model                 default (timm) | dense (legacy 2D) | volume (3D)
+  trainer               default | cpu | gpu | mps
   optimizer             adam (default) | adamw
   scheduler             plateau (default) | cosine; use '~scheduler' to disable
   loss                  cross_entropy (default)
@@ -216,13 +226,9 @@ python source/export_onnx.py --help
                         volume_acc | volume_auc (binary) | volume_loss
   callbacks             default | none | model_checkpoint | early_stopping |
                         model_summary | rich_progress_bar
-  logger                omitted (off) | csv | swanlab | wandb | tensorboard | aim |
-                        comet | mlflow | neptune | many_loggers (csv+tensorboard+wandb)
+  logger                omitted (off) | csv | swanlab | wandb
                         logger=csv,swanlab combines loggers; -m sweeps them instead
   experiment            omitted | example (overrides several training defaults)
-  debug                 omitted | default (1 epoch) | fdr (1 batch) | limit (subset) |
-                        overfit (3 batches) | profiler (timings); disables callbacks/loggers
-  hparams_search        omitted | mnist_optuna (requires the search extra)
   paths, extras, hydra  default; local=default is optional and machine-specific
 ```
 
@@ -233,28 +239,33 @@ python source/export_onnx.py --help
 
 ```text
   lr, epochs, workers   positive learning rate (0.001), epoch count (10), workers >= 0 (0)
-  batch_size            global batch size (128)
+  batch_size            batch size per fold (128)
   num_classes           number of classes (10 for MNIST)
-  transforms.mean, transforms.std          grayscale channel lists (MNIST) or both null
-  transforms.rgb_mean, transforms.rgb_std  RGB lists or both null (default)
-  transforms.horizontal_flip, transforms.vertical_flip  training probabilities [0,1] (0)
+  transforms.grayscale.mean, transforms.grayscale.std   grayscale normalization
+  transforms.rgb._target_                  RGB preprocessing (Identity)
+  transforms.train.transforms              ordered torchvision v2 operations
+  transforms.train.transforms.0.p          horizontal flip probability (0)
+  transforms.train.transforms.1.p          vertical flip probability (0)
+  transforms.valid._target_                validation, OOF and inference (Identity)
   data.transforms       inherits transforms
   ema                   bool (false); average after every optimizer update
   ema_decay             number in [0,1) (0.999)
   swa                   bool (false); average at epoch end; mutually exclusive with ema
   swa_start             first SWA epoch (1, one-based)
-  strict_resume         bool (true); check settings, world size and data fingerprint
+  snapshot              bool (true); archive source and resolved settings per fold
+  strict_resume         bool (true), check active settings and world size in addition to the fold manifest
+  hash_files            bool (false), include file contents in the digest once per run (requires filepath)
   output_policy         error (default) | overwrite; use a fresh directory for resume
   ckpt_path             null (default) | checkpoint path; resume one split only
+  objective             metric key for the objective (loss) or null
   seed                  integer (42) | null to skip global seeding
   tags                  string list ([]); e.g. 'tags=[baseline,aug]'
   task_name             string (train); controls the log filename
   run_id                string (generated from time, model, metric, seed, LR and batch size)
-  fold                  all (default) | 1 | 1,3 | A,B; use IDs from the CSV
+  fold                  all (default) | 1 | [1,3] | 1,3 | A,B; use IDs from the CSV
                         Run python source/gen_fold.py first if you have no CSV.
   aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
   top_k                 positive integer (5); topk_mean uses up to this many slices
-  parallel              bool (false); one fold per visible GPU, no torchrun or DDP
   oof                   true (default) | false
                         Exports held-out predictions. Does not toggle epoch validation.
                         Fast dev runs skip OOF. No separate test switch.
@@ -270,20 +281,23 @@ python source/export_onnx.py --help
   data.fold_csv              auto (data_dir/fold.csv) | CSV path (required)
   data.image_root            path for relative images (default: CSV directory)
   data.input_type            2d (default) | rgb | 2.5d | 3d
-  data.image_size            28 (default) | positive integer | null (native) | [D,H,W] (3d)
+  data.image_size            28 (default) | positive integer | null (native) | [H,W] | [D,H,W] (3d)
   CSV column overrides       null (canonical name) or original header for each key:
                              data.columns.sample_id, data.columns.filepath, data.columns.fold,
                              data.columns.target, data.columns.group_id, data.columns.volume_id,
                              data.columns.slice_id, data.columns.volume_target, data.columns.weight
   data.batch_size            positive global integer (128), divisible by world size
-  data.seed                  integer | null (inherits seed); loader randomness
   data.num_workers           integer >= 0 (0)
   data.pin_memory            bool (false)
-  model.net.input_size       positive integer (784 for MNIST)
-  model.net.lin1_size        positive integer (64)
-  model.net.lin2_size        positive integer (128)
-  model.net.lin3_size        positive integer (64)
-  model.net.output_size      positive integer (10 classes for MNIST)
+  model.model_name           timm architecture (mobilenetv3_small_050)
+  model.pretrained           bool (false)
+  model.in_chans             input channels (1)
+  model.num_classes          inherits num_classes
+  model.input_size       positive integer (784 for MNIST)
+  model.lin1_size        positive integer (64)
+  model.lin2_size        positive integer (128)
+  model.lin3_size        positive integer (64)
+  model.output_size      positive integer (10 classes for MNIST)
 ```
 
 </details>
@@ -292,8 +306,7 @@ python source/export_onnx.py --help
 <summary>设备、精度与训练控制</summary>
 
 ```text
-  trainer.accelerator              cpu (default) | auto | gpu | cuda | mps
-  trainer.devices                  1 (default) | auto | local torchrun process count
+  trainer.accelerator              auto (default) | cpu | gpu | cuda | mps
   trainer.min_epochs               integer >= 0 (1); early stopping lower bound
   trainer.max_epochs               positive integer (10)
   trainer.check_val_every_n_epoch  positive integer (1)
@@ -301,8 +314,6 @@ python source/export_onnx.py --help
   trainer.compile                  bool (false)
   trainer.deterministic            bool (false); takes priority over benchmark
   trainer.benchmark                bool (false); cuDNN benchmarking
-  trainer.strategy               auto (default) | ddp (requires torchrun)
-  trainer.sync_batchnorm         bool (true in trainer=ddp, otherwise false); CUDA DDP
   trainer.precision              32 (default) | 32-true | 16 | 16-mixed | bf16 | bf16-mixed
                                    CPU maps FP16 to BF16
   trainer.accumulate_grad_batches  positive integer (1); align mid-epoch validation to updates
@@ -338,8 +349,7 @@ python source/export_onnx.py --help
   metric.monitor            val/acc | val/loss | custom val/<key>
                             val/volume_acc | val/volume_auc | val/volume_loss
   metric.mode               max (accuracy) | min (loss)
-  metric.meter._partial_    true (required for the device-aware meter factory)
-  optimized_metric        logged scalar key (unset; Optuna uses the best monitored value)
+  metric.metrics.acc.average  micro (sample accuracy)
 ```
 
 </details>
@@ -396,19 +406,6 @@ python source/export_onnx.py --help
   logger.wandb.group                   string (empty)
   logger.wandb.tags                    string list ([])
   logger.wandb.job_type                string (empty)
-  logger.tensorboard.save_dir          directory (output_dir/tensorboard)
-  logger.tensorboard.prefix            string (empty)
-  logger.aim.repo                      directory (paths.root_dir)
-  logger.aim.experiment                string | null (default)
-  logger.aim.system_tracking_interval  seconds (10)
-  logger.aim.log_system_params         bool (true)
-  logger.aim.capture_terminal_logs     bool (false)
-  logger.comet.project_name            string (torch-hydra-template)
-  logger.comet.offline                 bool (false)
-  logger.mlflow.tracking_uri           URI (SQLite under paths.log_dir)
-  logger.mlflow.tags                   mapping | null (default)
-  logger.mlflow.experiment_name      string (default)
-  logger.neptune.project               workspace/project string
 ```
 
 </details>
@@ -421,12 +418,12 @@ python source/export_onnx.py --help
   paths.data_dir             dataset directory (root_dir/data)
   paths.log_dir              experiment directory (root_dir/logs)
   paths.output_dir           runtime output directory; prefer hydra.run.dir
-  paths.work_dir             working directory (Hydra runtime cwd)
   extras.ignore_warnings     bool (false)
   extras.enforce_tags        bool (false)
   extras.print_config        bool (true)
-  model._target_, model.net._target_, optimizer._target_,
-  scheduler._target_, loss._target_, metric.meter._target_, callbacks.<name>._target_,
+  data.dataset._target_, data.loader._target_,
+  model._target_, optimizer._target_,
+  scheduler._target_, loss._target_, metric.metrics.<name>._target_, callbacks.<name>._target_,
   logger.<name>._target_     importable Python class or factory; extra keys depend on it
 ```
 
@@ -441,18 +438,6 @@ python source/export_onnx.py --help
   hydra.sweep.subdir         trial directory template (job number and run ID)
   hydra.job_logging.root.level  DEBUG | INFO (default) | WARNING | ERROR | CRITICAL
   hydra.job_logging.handlers.file.filename  log path (output_dir/<task_name>.log)
-  With hparams_search=mnist_optuna:
-  hydra.sweeper.direction    minimize | maximize (from metric.mode)
-  hydra.sweeper.n_trials     positive integer (20)
-  hydra.sweeper.n_jobs       positive integer (1)
-  hydra.sweeper.storage      storage URL | null (in memory)
-  hydra.sweeper.study_name   string | null (auto)
-  hydra.sweeper._target_     sweeper class (OptunaSweeper)
-  hydra.sweeper.sampler._target_  sampler class (TPESampler)
-  hydra.sweeper.sampler.seed  integer (1234)
-  hydra.sweeper.sampler.n_startup_trials  integer >= 0 (10)
-  hydra.sweeper.params       search expressions: optimizer.lr, data.batch_size,
-                             model.net.lin1_size, model.net.lin2_size, model.net.lin3_size
 ```
 
 </details>
@@ -467,7 +452,7 @@ python source/export_onnx.py --help
   -r, --run                  single run (default)
   -m, --multirun             sweep, e.g. -m optimizer.lr=0.001,0.003
   -cp, --config-path PATH    replace the config search path
-  -cn, --config-name NAME    select a config (train)
+  -cn, --config-name NAME    select a config (train_job)
   -cd, --config-dir PATH     add a config directory
   -i, --info                 all | config | defaults | defaults-tree | plugins | searchpath
   -sc, --shell-completion    install=bash | uninstall=bash | install=fish | uninstall=fish
@@ -487,7 +472,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.10.2},
+  version = {0.11.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

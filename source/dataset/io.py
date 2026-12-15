@@ -1,29 +1,25 @@
-"""Read CSV manifests, images and volumes; preserve canonical fold encoding."""
+"""Read and validate classification manifests without importing the training stack."""
 
 import csv
 import hashlib
 import io
-import os
-import re
-from collections import defaultdict
+import json
 from pathlib import Path
 
-import numpy as np
-from PIL import Image
+from omegaconf import ListConfig, OmegaConf
 
 
-def identifier(raw):
-    text = str(raw).strip() if raw is not None else ""
-    if not text:
-        raise ValueError("Missing sample or fold identifier")
-    return int(text) if re.fullmatch(r"0|[1-9][0-9]*", text) else text
+def identifier(value):
+    text = str(value)
+    if not text.strip():
+        raise ValueError("Empty identifier")
+    return int(text) if text.isdecimal() and str(int(text)) == text else text
 
 
-def fold_id(raw):
-    value = identifier(raw)
-    if isinstance(value, str) and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value):
-        raise ValueError(f"Invalid fold name: {value}")
-    return value
+def fold_id(value):
+    if type(value) not in (int, str) or any(c in str(value) for c in "/\\\0"):
+        raise ValueError(f"Invalid fold: {value!r}")
+    return identifier(value)
 
 
 def sort_key(value):
@@ -31,184 +27,194 @@ def sort_key(value):
 
 
 def read_rows(path, columns=None, *, require_fold=True, root=None, originals=None):
-    """Parse canonical rows, optionally retaining untouched CSV fields by sample ID."""
-    path = Path(path).expanduser().resolve(strict=True)
-    base = Path(root).resolve() if root else path.parent
+    path = Path(path).expanduser()
+    base = Path(root).expanduser() if root else path.parent
+    aliases = {v: k for k, v in (columns or {}).items() if v}
+    if len(aliases) != sum(bool(v) for v in (columns or {}).values()):
+        raise ValueError("Duplicate CSV column mapping")
+    rows = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         fields = reader.fieldnames or []
-        rename = {src: dest for dest, src in (columns or {}).items() if src}
-        if set(rename) - set(fields) or len(rename) != sum(
-            bool(s) for s in (columns or {}).values()
-        ):
-            raise ValueError(f"Missing or duplicated mapped column in {path}")
-        names = [rename.get(key, key) for key in fields]
-        if len(names) != len(set(names)) or not names:
-            raise ValueError("Missing or ambiguous CSV headers")
-        rows = {}
-        for line, raw in enumerate(reader, 2):
+        names = [aliases.get(k, k) for k in fields]
+        if len(set(names)) != len(fields):
+            raise ValueError(f"Invalid or duplicate CSV columns: {fields}")
+        for raw in reader:
             if None in raw or None in raw.values():
-                raise ValueError(f"Malformed CSV row {line}")
-            row = {rename.get(k, k): v.strip() for k, v in raw.items()}
-            idx = identifier(row.get("sample_id", row.get("filepath")))
+                raise ValueError(f"Invalid CSV row {reader.line_num}")
+            row = dict(zip(names, raw.values(), strict=True))
+            idx = identifier(row.get("sample_id") or row.get("filepath", ""))
             if idx in rows:
-                raise ValueError(f"Duplicate sample_id {idx}")
+                raise ValueError(f"Duplicate sample_id: {idx}")
             row["sample_id"] = idx
-            if require_fold or row.get("fold"):
-                row["fold"] = fold_id(row.get("fold"))
             if row.get("filepath"):
                 row["filepath"] = str((base / row["filepath"]).resolve())
-            rows[idx] = row
+            if row.get("fold"):
+                row["fold"] = fold_id(row["fold"])
+            elif require_fold:
+                raise ValueError(f"Missing fold for {idx}")
             if originals is not None:
                 originals[idx] = raw
+            rows[idx] = row
     if not rows:
-        raise ValueError("Empty CSV")
+        raise ValueError(f"Empty manifest: {path}")
     return rows
 
 
-def csv_bytes(rows):
-    stream = io.StringIO(newline="")
-    writer = csv.DictWriter(
-        stream, fieldnames=list(next(iter(rows.values()))), lineterminator="\n"
-    )
+def check_groups(rows):
+    for key in ("group_id", "volume_id"):
+        seen = {}
+        for row in rows.values():
+            group = row.get(key)
+            if group not in (None, "") and seen.setdefault(group, row["fold"]) != row["fold"]:
+                raise ValueError(f"Data leakage: {key} {group} crosses folds")
+
+
+def resolve_csv(data):
+    value = data.get("fold_csv", "auto")
+    if value == "auto":
+        return Path(data["data_dir"]).expanduser() / "fold.csv"
+    if not value:
+        raise FileNotFoundError("Set data.fold_csv or run gen_fold first")
+    return Path(value).expanduser()
+
+
+def training_rows(data):
+    path = resolve_csv(data)
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} missing. Run gen_fold first")
+    rows = read_rows(path, data.get("columns"), root=data.get("image_root"))
+    check_groups(rows)
+    return rows
+
+
+def resolve_folds(cfg, rows=None):
+    if rows is None:
+        rows = training_rows(cfg.data)
+    available = {r["fold"] for r in rows.values()}
+    if cfg.fold == "all":
+        return sorted(available, key=sort_key)
+    selected = cfg.fold if isinstance(cfg.fold, (list, ListConfig)) else [cfg.fold]
+    folds = [fold_id(f) for f in selected]
+    if not folds or len(folds) != len(set(folds)) or not available.issuperset(folds):
+        raise ValueError(f"Invalid or duplicate folds: {folds}")
+    return folds
+
+
+def _write(stream, rows, columns):
+    writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\n")
     writer.writeheader()
-    writer.writerows(rows.values())
+    writer.writerows(rows)
+
+
+def csv_bytes(rows):
+    stream = io.StringIO()
+    _write(stream, rows.values(), list(next(iter(rows.values()))))
     return stream.getvalue().encode()
+
+
+def write_rows(rows, path, *, overwrite=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb" if overwrite else "xb") as stream:
+        stream.write(csv_bytes(rows))
+
+
+def write_table(path, rows, columns=None):
+    if columns is None:
+        columns = list(rows[0])
+    with Path(path).open("w", encoding="utf-8", newline="") as stream:
+        _write(stream, rows, columns)
 
 
 def digest(rows):
     return hashlib.sha256(csv_bytes(rows)).hexdigest()
 
 
-def write_rows(rows, path, *, overwrite=False):
+def fingerprint(rows, manifest_hash):
+    """Optionally include each distinct manifest file once per run."""
+    checksum = hashlib.sha256(bytes.fromhex(manifest_hash))
+    for path in dict.fromkeys(r.get("filepath") for r in rows.values()):
+        if not path:
+            raise ValueError("hash_files=true requires a filepath for each sample")
+        with open(path, "rb") as stream:
+            checksum.update(hashlib.file_digest(stream, "sha256").digest())
+    return checksum.hexdigest()
+
+
+def read_evaluation(root, *, required=False):
+    path = root / "evaluation.json"
+    if not required and not path.exists():
+        return {}, {}
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if settings.get("task") != "classification":
+        raise ValueError("Expected a classification run")
+    rows = read_rows(root / "fold.csv")
+    if digest(rows) != settings["fold_sha256"]:
+        raise ValueError("fold.csv changed after training")
+    return settings, rows
+
+
+def freeze_manifest(cfg, rows, folds, root):
+    """Record the same canonical assignments and evaluation policy for all fold jobs."""
+    folders = [root, *(root / f"fold_{fold}" for fold in folds)]
+    original = resolve_csv(cfg.data).resolve()
+    if any(original == (folder / "fold.csv").resolve() for folder in folders):
+        raise ValueError("Choose a run directory separate from the input CSV")
+    table = csv_bytes(rows)
+    size = cfg.data.image_size
+
+    settings = {
+        "task": "classification",
+        "num_classes": cfg.model.get("num_classes", cfg.num_classes),
+        "transforms": OmegaConf.to_container(cfg.data.transforms, resolve=True),
+        "aggregation": cfg.aggregation,
+        "top_k": cfg.top_k,
+        "fold_sha256": hashlib.sha256(table).hexdigest(),
+        "input_type": cfg.data.input_type,
+        "image_size": list(size) if hasattr(size, "__iter__") else size,
+    }
+    metadata = json.dumps(settings, indent=2) + "\n"
+    for folder in folders:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "fold.csv").write_bytes(table)
+        (folder / "evaluation.json").write_text(metadata, encoding="utf-8")
+    return settings["fold_sha256"]
+
+
+def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
+    import torch
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = csv_bytes(rows)
-    if not overwrite:
-        with path.open("xb") as file:
-            file.write(content)
-        return
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_bytes(content)
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    if (
+        probabilities.ndim != 2
+        or probabilities.size(1) < 2
+        or not torch.isfinite(probabilities).all()
+    ):
+        raise ValueError("Expected finite predictions")
+    if len(ids) != len(probabilities) or (targets is not None and len(targets) != len(ids)):
+        raise ValueError("Sample IDs, probabilities and targets must have equal lengths")
+    columns = ["sample_id"]
+    if targets is not None:
+        columns.extend(["fold", "target"])
+    columns.append("prediction")
+    columns.extend(f"prob_{i}" for i in range(probabilities.size(1)))
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(columns)
+        for i, probs in enumerate(probabilities.tolist()):
+            meta = (
+                [fold, int(targets[i]) if str(targets[i]) else ""] if targets is not None else []
+            )
+            writer.writerow([ids[i], *meta, probs.index(max(probs)), *probs])
 
 
-def check_groups(rows):
-    owners = {}
-    images = set()
-    for row in rows.values():
-        for key in ("volume_id", "group_id", "filepath"):
-            value = row.get(key)
-            if value and owners.setdefault((key, value), row["fold"]) != row["fold"]:
-                raise ValueError(f"Cross-fold leakage: {key}={value}")
-        if row.get("filepath"):
-            item = (row["filepath"], row.get("slice_id", ""))
-            if item in images:
-                raise ValueError(f"Duplicate image/slice {item}")
-            images.add(item)
-
-
-def resolve_csv(data):
-    path = data.get("fold_csv")
-    if path == "auto":
-        candidate = Path(data["data_dir"]) / "fold.csv"
-        return candidate if candidate.is_file() else None
-    return Path(path).expanduser() if path else None
-
-
-def training_rows(data):
-    path = resolve_csv(data)
-    if path is None or not path.is_file():
-        raise FileNotFoundError(
-            f"Missing fold CSV: {path or data.get('data_dir')}. Set data.fold_csv=PATH or run python source/gen_fold.py first."
-        )
-    rows = read_rows(path, data.get("columns"), root=data.get("image_root"))
-    check_groups(rows)
-    if len({r["fold"] for r in rows.values()}) < 2:
-        raise ValueError("Training requires at least two distinct folds")
-    return rows
-
-
-def write_table(path, rows, fields=None):
-    """Write a report CSV without changing the canonical fold-manifest encoding."""
-    path.parent.mkdir(exist_ok=True, parents=True)
-    with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields if fields is not None else list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def read_array(path):
-    path = Path(path)
-    if path.suffix.lower() == ".npy":
-        array = np.load(path, allow_pickle=False)
-    elif path.name.lower().endswith((".nii", ".nii.gz")):
-        import nibabel as nib
-
-        array = nib.as_closest_canonical(nib.load(str(path))).get_fdata(dtype=np.float32).T
-    else:
-        with Image.open(path) as image:
-            if getattr(image, "n_frames", 1) > 1:
-                raise ValueError("Use NPY or NIfTI for multi-frame data")
-            array = np.array(image)
-            if array.ndim != 2:
-                raise ValueError("Expected a single-channel image or mask")
-    if array.ndim not in (2, 3) or not array.size or not np.isfinite(array).all():
-        raise ValueError(f"Invalid image or volume {path}")
-    return array
-
-
-def plane(row):
-    path = Path(row["filepath"])
-    if path.name.lower().endswith((".npy", ".nii", ".nii.gz")):
-        image = read_array(path)
-        if image.ndim == 3:
-            if not str(row.get("slice_id", "")):
-                raise ValueError("Set data.input_type=3d for volumes or provide slice_id")
-            z = int(row["slice_id"])
-            if not 0 <= z < len(image):
-                raise ValueError("slice_id out of bounds")
-            image = image[z]
-        return image
-    with Image.open(path) as image:
-        if getattr(image, "n_frames", 1) > 1:
-            raise ValueError("Use NPY or NIfTI for multi-frame data")
-        if image.mode in ("I", "I;16", "I;16B", "F"):
-            return np.array(image, dtype=np.float32)
-        return np.array(image.convert("L"))
-
-
-def stacks(rows):
-    groups = defaultdict(list)
-    for row in rows:
-        if not row.get("volume_id") or str(row.get("slice_id", "")) == "":
-            raise ValueError("Expected volume_id and slice_id")
-        groups[row["volume_id"]].append(row)
-    for key, items in groups.items():
-        items.sort(key=lambda r: int(r["slice_id"]))
-        if len({int(r["slice_id"]) for r in items}) != len(items):
-            raise ValueError(f"Duplicate slice_id in {key}")
-        if len({r.get("fold") for r in items}) != 1:
-            raise ValueError(f"Volume {key} crosses folds")
-    return groups
-
-
-def neighbors(rows):
-    context = {}
-    for items in stacks(rows).values():
-        padded = [items[0], *items, items[-1]]
-        for i, row in enumerate(items):
-            context[row["sample_id"]] = padded[i : i + 3]
-    return context
-
-
-def volume(row):
-    if str(row.get("slice_id", "")):
-        raise ValueError("3d uses one row per volume, not one row per slice")
-    array = read_array(row["filepath"])
-    if array.ndim != 3:
-        raise ValueError("Expected a D,H,W volume")
-    return np.ascontiguousarray(array, dtype=np.float32)
+def write_volumes(path, volumes):
+    with Path(path).open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        n = len(next(iter(volumes.values()))["probs"])
+        fields = ("fold", "target", "prediction", "num_slices")
+        writer.writerow(["volume_id", *fields, *(f"prob_{i}" for i in range(n))])
+        for key, row in volumes.items():
+            writer.writerow([key, *(row[field] for field in fields), *row["probs"]])

@@ -83,9 +83,9 @@ def _source_rows(cfg):
             }
             for i, p in enumerate(files)
         }
-    from torchvision.datasets import MNIST
+    from hydra.utils import call as initialize
 
-    pool = MNIST(cfg.data_dir, train=True, download=True)
+    pool = initialize(cfg.indexed_dataset, _partial_=True)(cfg.data_dir, train=True, download=True)
     return {i: {"sample_id": i, "target": int(y)} for i, y in enumerate(pool.targets)}
 
 

@@ -20,7 +20,6 @@ def test_train_config(cfg_train: DictConfig) -> None:
     assert build_datasets(cfg_train.data, cfg_train.fold).valid
     initialize(cfg_train.model)
     assert "_target_" not in cfg_train.trainer
-    assert cfg_train.trainer.devices == 1
 
 
 def test_package_targets():
@@ -39,24 +38,48 @@ def test_package_targets():
             for value in node:
                 yield from targets(value)
 
-    assert {p.name for p in CONFIG_DIR.glob("*.yaml")} == {
-        "base.yaml",
-        "train.yaml",
-        "advanced.yaml",
-    }
+    with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base="1.3"):
+        for name in ("train_job", "gen_fold", "inference", "analyze", "export"):
+            assert hydra.compose(config_name=name)
     for target in targets(PRESETS):
         if target.startswith("source."):
             module, _, name = target.rpartition(".")
             assert callable(getattr(import_module(module), name)), target
 
 
+def test_training_presets_only_compose_selected_options():
+    from configs import CONFIG_DIR
+
+    with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base="1.3"):
+        cfg = hydra.compose(
+            config_name="train_job",
+            overrides=[
+                "model=dense",
+                "trainer=cpu",
+                "optimizer=adamw",
+                "scheduler=cosine",
+                "epochs=9",
+                "metric=loss",
+                "callbacks=none",
+            ],
+        )
+        for name in ("inference", "export"):
+            assert hydra.compose(config_name=name, overrides=["model=dense"]).model == cfg.model
+    assert "groups" not in cfg
+    assert "model_name" not in cfg.model
+    assert cfg.trainer.accelerator == "cpu"
+    assert cfg.optimizer._target_ == "torch.optim.AdamW"
+    assert cfg.scheduler.T_max == 9
+    assert cfg.metric.monitor == "val/loss"
+    assert not cfg.callbacks
+
+
 def test_logger_shorthand(monkeypatch):
     import sys
 
-    from source.engine.distributed import distributed_cli
+    from source.utils.runtime import training_cli
 
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    entry = distributed_cli(lambda: sys.argv[1:], worker=None)
+    entry = training_cli(lambda: sys.argv[1:])
     monkeypatch.setattr(sys, "argv", ["train", "logger=csv,swanlab", "fold=0,3"])
     assert entry() == ["logger=[csv,swanlab]", "fold=[0,3]"]
     monkeypatch.setattr(sys, "argv", ["train", "-m", "logger=csv,swanlab"])
@@ -70,11 +93,13 @@ def test_training_reference_covers_presets_in_both_readmes():
 
     import yaml
 
+    from configs import GLOBAL_GROUPS
+
     root = Path(__file__).resolve().parents[1]
     configs = root / "configs"
     train = yaml.safe_load((configs / "train.yaml").read_text(encoding="utf-8"))
-    groups = yaml.safe_load((configs / "base.yaml").read_text(encoding="utf-8"))["groups"]
-    groups.update(yaml.safe_load((configs / "advanced.yaml").read_text(encoding="utf-8")))
+    base = yaml.safe_load((configs / "base.yaml").read_text(encoding="utf-8"))
+    groups = {**base["groups"], **train.pop("groups")}
     assert "help" not in groups and "task" not in groups
     references = [
         re.findall(r"```text\n(.*?)\n```", (root / name).read_text(encoding="utf-8"), re.DOTALL)
@@ -82,7 +107,7 @@ def test_training_reference_covers_presets_in_both_readmes():
     ]
     assert references[0] == references[1]
     help_text = "\n".join(references[0])
-    presets = next(section for section in references[0] if "mnist (default)" in section)
+    presets = next(section for section in references[0] if "volume (3D)" in section)
 
     def check_fields(node, prefix):
         for key, value in node.items():
@@ -95,12 +120,11 @@ def test_training_reference_covers_presets_in_both_readmes():
                 assert path in help_text, path
 
     check_fields(train, "")
+    for key in ("data", "paths", "extras"):
+        check_fields(base[key], key + ".")
+    check_fields(base["runtime"], "")
     for group, options in groups.items():
-        if group == "hydra":
-            continue
-        prefix = (
-            "" if group in {"runtime", "debug", "experiment", "hparams_search"} else group + "."
-        )
+        prefix = "" if group in GLOBAL_GROUPS else group + "."
         for name, config in options.items():
             assert name in presets
             check_fields(config, prefix)
@@ -178,3 +202,14 @@ def test_fold_csv_appends_only_fold(tmp_path):
     parsed = training_rows({"fold_csv": str(output), "columns": cfg.columns})
     assert [r["fold"] for r in parsed.values()] == [int(r[-1]) for r in rows]
     assert parsed["./imgs/000.png"]["filepath"] == str(tmp_path / "imgs/000.png")
+
+
+def test_shared_seed():
+    from configs import TRAIN
+
+    with hydra.initialize(version_base="1.3", config_path="../configs"):
+        train = hydra.compose(config_name="train_job", overrides=["experiment=example"])
+        assert "seed" not in train.data
+        assert train.seed == hydra.compose(config_name="gen_fold").seed == TRAIN["seed"]
+        for name in ("train_job", "gen_fold"):
+            assert hydra.compose(config_name=name, overrides=["seed=0"]).seed == 0

@@ -1,57 +1,32 @@
 """Build torchvision pipelines from YAML; sample geometric transforms only during training."""
 
 import torch
+from hydra.utils import call as initialize
 from torchvision import tv_tensors
 from torchvision.transforms import ToTensor, v2
 
 
-def normalization(config, *, rgb=False):
-    key = "rgb_" if rgb else ""
-    mean, std = config[key + "mean"], config[key + "std"]
-    if mean is None and std is None:
-        return torch.nn.Identity()
-    if (
-        not mean
-        or not std
-        or len(mean) != len(std)
-        or min(std) <= 0
-        or len(mean) not in ({1, 3} if rgb else {1})
-    ):
-        raise ValueError("Expected matching mean and positive std for each channel")
-    return v2.Normalize(list(mean), list(std))
-
-
-def _config(config):
+def _pipeline(config, key):
     if config is None:
         from configs import TRANSFORMS
 
-        return TRANSFORMS
-    return config
+        config = TRANSFORMS
+    return initialize(config[key], _convert_="all")
 
 
-def mnist_transforms(config=None):
-    return v2.Compose([ToTensor(), normalization(_config(config))])
+def grayscale_transforms(config=None, *, predict=False):
+    ops = [ToTensor(), _pipeline(config, "grayscale")]
+    if predict:
+        ops.append(valid_transform(config))
+    return v2.Compose(ops)
 
 
 def train_transform(config=None):
-    """Augment training images."""
-    config = _config(config)
-    ops = []
-    for name, op in [
-        ("horizontal_flip", v2.RandomHorizontalFlip),
-        ("vertical_flip", v2.RandomVerticalFlip),
-    ]:
-        probability = config[name]
-        if not 0 <= probability <= 1:
-            raise ValueError(f"{name} must be in [0, 1]")
-        if probability:
-            ops.append(op(p=probability))
-    return v2.Compose(ops) if ops else v2.Identity()
+    return _pipeline(config, "train")
 
 
 def valid_transform(config=None):
-    """Keep preprocessed validation and OOF samples unchanged by default."""
-    return v2.Identity()
+    return _pipeline(config, "valid")
 
 
 def validate_input(data):
@@ -62,13 +37,12 @@ def validate_input(data):
         size is not None
         and not (type(size) is int and size > 0)
         and not (
-            kind == "3d"
-            and hasattr(size, "__len__")
-            and len(size) == 3
+            hasattr(size, "__len__")
+            and len(size) == (3 if kind == "3d" else 2)
             and all(type(v) is int and v > 0 for v in size)
         )
     ):
-        raise ValueError("image_size must be positive, null, or [D,H,W] for 3d")
+        raise ValueError("image_size must be positive, null, [H,W] for images or [D,H,W] for 3d")
 
 
 def resize_input(x, size, normalize):

@@ -1,38 +1,33 @@
+import json
 import logging
-from functools import wraps
+import os
+import re
 from pathlib import Path
 
 import torch
-import torch.distributed as dist
 from omegaconf import OmegaConf
 
-
-def current_rank():
-    return dist.get_rank() if dist.is_initialized() else 0
+log = logging.LoggerAdapter(logging.getLogger(__name__), {"epoch_detail": True})
 
 
-def rank_zero_only(fn):
-    @wraps(fn)
-    def wrapped(*args, **kwargs):
-        if not current_rank():
-            return fn(*args, **kwargs)
-
-    return wrapped
-
-
-class RankedLogger(logging.LoggerAdapter):
-    def __init__(self, name=__name__, rank_zero_only=False, extra=None):
-        super().__init__(logging.getLogger(name), extra or {})
-        self.rank_zero_only = rank_zero_only
-
-    def log(self, level, msg, *args, rank=None, **kwargs):
-        actual = current_rank()
-        if (self.rank_zero_only and actual) or rank not in (None, actual):
-            return
-        super().log(level, f"[rank {actual}] {msg}", *args, **kwargs)
-
-
-log = RankedLogger(__name__, rank_zero_only=True, extra={"epoch_detail": True})
+def redact(value):
+    """Remove credential fields before publishing structured configuration."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                "[redacted]"
+                if re.search(
+                    r"password|passwd|secret|token|api[_-]?key|private[_-]?key|authorization|access[_-]?key",
+                    str(key),
+                    re.IGNORECASE,
+                )
+                else redact(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    return value
 
 
 def run_metadata(cfg):
@@ -56,7 +51,20 @@ def run_metadata(cfg):
     }
 
 
-@rank_zero_only
+def open_loggers(cfg, model, run, stack):
+    """Close each logger at fold exit, including when a later logger fails to start."""
+    from hydra.utils import instantiate
+
+    loggers = []
+    for config in cfg.logger.values():
+        if config is not None:
+            logger = instantiate(config, _convert_="all")
+            stack.callback(logger.close)
+            loggers.append(logger)
+    log_hyperparameters(cfg, model, loggers, run)
+    return loggers
+
+
 def log_hyperparameters(cfg, model, loggers, run=None):
     hparams = dict(run or run_metadata(cfg))
     cfg = OmegaConf.to_container(cfg)
@@ -70,7 +78,7 @@ def log_hyperparameters(cfg, model, loggers, run=None):
     hparams["model/params/trainable"] = trainable
     hparams["model/params/non_trainable"] = total - trainable
     for logger in loggers:
-        logger.log_hyperparams(hparams)
+        logger.log_hyperparams(redact(hparams))
 
 
 def record_metrics(stage, scores, *, epoch, step, loggers):
@@ -81,19 +89,21 @@ def record_metrics(stage, scores, *, epoch, step, loggers):
     return {key: torch.tensor(value) for key, value in values.items()}
 
 
-def task_wrapper(task_func):
-    """Report failures without swallowing the original traceback."""
-
-    task_log = RankedLogger(task_func.__module__, rank_zero_only=True)
-
-    @wraps(task_func)
-    def wrap(cfg):
-        try:
-            return task_func(cfg=cfg)
-        except Exception:
-            task_log.exception("Task failed")
-            raise
-        finally:
-            task_log.info("Output dir: %s", cfg.paths.output_dir)
-
-    return wrap
+def summarize_run(results, output_dir):
+    """Summarize selected folds and index the weights actually used for inference."""
+    root = Path(output_dir)
+    metrics = {fold: result["metrics"] for fold, result in results.items()}
+    checkpoints = {fold: result["inference_path"] for fold, result in results.items()}
+    common = set.intersection(*(set(scores) for scores in metrics.values()))
+    aggregated = {
+        key: torch.stack([scores[key] for scores in metrics.values()]).mean() for key in common
+    }
+    paths = {
+        str(fold): os.path.relpath(path, root) if path else None
+        for fold, path in checkpoints.items()
+    }
+    if any(paths.values()):
+        (root / "checkpoints.json").write_text(
+            json.dumps(paths, indent=2) + "\n", encoding="utf-8"
+        )
+    return aggregated

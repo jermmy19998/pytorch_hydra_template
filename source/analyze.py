@@ -1,6 +1,5 @@
 """Load held-out predictions into a temporary local FiftyOne dataset."""
 
-import json
 import os
 from pathlib import Path
 
@@ -13,10 +12,12 @@ else:
     os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
 
 from configs import CONFIG_DIR
-from source.dataset.io import check_groups, digest, fold_id, read_rows, stacks
+from source.dataset.io import fold_id, read_evaluation, read_rows
 
 
 def volume_rows(root, rows):
+    from source.dataset.dataset import stacks
+
     predictions = read_rows(root / "oof_volume.csv", {"sample_id": "volume_id"})
     images = {
         str(key): dict(
@@ -45,16 +46,7 @@ def load_oof(cfg):
     if not cfg.cv_dir:
         raise ValueError("Set cv_dir to a training run with OOF predictions")
     root = Path(cfg.cv_dir).expanduser()
-    settings = json.loads((root / "evaluation.json").read_text())
-    manifest = root / "fold.csv"
-    if not manifest.exists() and root.name.startswith("fold_"):
-        manifest = root.parent / "fold.csv"
-    rows = read_rows(manifest)
-    if digest(rows) != settings["fold_sha256"]:
-        raise ValueError("The training fold.csv has changed")
-    check_groups(rows)
-    if settings["task"] != "classification":
-        raise ValueError("Expected a classification run")
+    settings, rows = read_evaluation(root, required=True)
     if cfg.level == "volume":
         rows, predictions = volume_rows(root, rows)
     elif cfg.level == "sample":

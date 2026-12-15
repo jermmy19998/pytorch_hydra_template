@@ -7,22 +7,23 @@ import rich
 import rich.syntax
 import rich.tree
 from hydra.core.hydra_config import HydraConfig
-from more_itertools import first_true
 from omegaconf import DictConfig, OmegaConf, open_dict
 from rich.console import Console
 from rich.prompt import Prompt
 from rich.text import Text
 
-from source.utils.logging import RankedLogger, rank_zero_only
-
-log = RankedLogger(__name__, rank_zero_only=True)
+log = logging.getLogger(__name__)
 
 
 def job_log_handler():
     """Find the Hydra job log, not third-party or test capture handlers."""
-    return first_true(
-        logging.getLogger().handlers,
-        pred=lambda h: isinstance(h, logging.FileHandler) and h.name == "file",
+    return next(
+        (
+            h
+            for h in logging.getLogger().handlers
+            if isinstance(h, logging.FileHandler) and h.name == "file"
+        ),
+        None,
     )
 
 
@@ -43,7 +44,6 @@ def print_report(content, *, console=None, soft_wrap=False):
         handler.release()
 
 
-@rank_zero_only
 def print_config_tree(
     cfg: DictConfig,
     print_order: Sequence[str] = (
@@ -94,7 +94,6 @@ def print_config_tree(
             rich.print(tree, file=file)
 
 
-@rank_zero_only
 def enforce_tags(cfg: DictConfig, save_to_file: bool = False) -> None:
     """Prompt for missing tags outside multirun mode."""
     if not cfg.get("tags"):

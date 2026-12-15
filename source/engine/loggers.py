@@ -1,7 +1,6 @@
 """Native Python SDK adapters. Optional packages are imported only when selected."""
 
 import csv
-import json
 from pathlib import Path
 
 import yaml
@@ -42,27 +41,14 @@ class CSVLogger:
         self.file.close()
 
 
-class TensorBoardLogger:
-    def __init__(self, save_dir, prefix=""):
-        from torch.utils.tensorboard import SummaryWriter
-
-        self.writer = SummaryWriter(save_dir)
-        self.prefix = prefix
-
-    def log_hyperparams(self, params):
-        self.writer.add_text("hparams", yaml.safe_dump(params))
-
-    def log_metrics(self, metrics, step):
-        for k, v in metrics.items():
-            self.writer.add_scalar(self.prefix + k, v, step)
-
-    def close(self):
-        self.writer.close()
-
-
 class WandbLogger:
     def __init__(self, save_dir, offline=False, id=None, **kwargs):
-        import wandb
+        try:
+            import wandb
+        except ModuleNotFoundError as exc:
+            if exc.name != "wandb":
+                raise
+            raise ImportError("logger=wandb requires the optional wandb package") from exc
 
         self.run = wandb.init(
             dir=save_dir,
@@ -80,77 +66,6 @@ class WandbLogger:
 
     def close(self):
         self.run.finish()
-
-
-class AimLogger:
-    def __init__(self, **kwargs):
-        from aim import Run
-
-        self.run = Run(**kwargs)
-
-    def log_hyperparams(self, params):
-        self.run["hparams"] = params
-
-    def log_metrics(self, metrics, step):
-        for k, v in metrics.items():
-            if k != "epoch":
-                self.run.track(v, name=k, step=step, epoch=metrics["epoch"])
-
-    def close(self):
-        self.run.close()
-
-
-class MLFlowLogger:
-    def __init__(self, tracking_uri, tags=None, experiment_name="default"):
-        import mlflow
-
-        self.mlflow = mlflow
-        mlflow.set_tracking_uri(tracking_uri)
-        mlflow.set_experiment(experiment_name)
-        mlflow.start_run(tags=tags)
-
-    def log_hyperparams(self, params):
-        self.mlflow.log_params({k: json.dumps(v) for k, v in params.items()})
-
-    def log_metrics(self, metrics, step):
-        self.mlflow.log_metrics(metrics, step=step)
-
-    def close(self):
-        self.mlflow.end_run()
-
-
-class CometLogger:
-    def __init__(self, project_name, offline=False, **kwargs):
-        import comet_ml
-
-        self.run = comet_ml.start(project_name=project_name, online=not offline, **kwargs)
-
-    def log_hyperparams(self, params):
-        self.run.log_parameters(params)
-
-    def log_metrics(self, metrics, step):
-        self.run.log_metrics(metrics, step=step)
-
-    def close(self):
-        self.run.end()
-
-
-class NeptuneLogger:
-    def __init__(self, project):
-        import neptune
-
-        self.run = neptune.init_run(project=project)
-
-    def log_hyperparams(self, params):
-        self.run["hparams"] = json.dumps(params)
-
-    def log_metrics(self, metrics, step):
-        for k, v in metrics.items():
-            if k != "epoch":
-                self.run[k].append(v, step=step)
-
-    def close(self):
-        self.run.stop()
 
 
 class SwanLabLogger:
