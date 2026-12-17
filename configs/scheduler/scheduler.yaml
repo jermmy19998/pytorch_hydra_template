@@ -1,0 +1,18 @@
+_shared_:
+  _target_: timm.scheduler.create_scheduler_v2
+  interval: epoch
+  # Linear warmup within the total training budget. Set to 0 to disable.
+  warmup_epochs: 0
+  warmup_lr: 0.000001
+  min_lr: 0.0
+
+cosine:
+  sched: cosine
+  T_max: "${training.epochs}"
+
+plateau:
+  sched: plateau
+  monitor: val/loss
+  mode: min
+  factor: 0.1
+  patience: 10

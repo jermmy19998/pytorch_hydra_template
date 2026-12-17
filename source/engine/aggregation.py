@@ -1,31 +1,38 @@
 """Optional classification of volumes from slice probabilities."""
 
-import numpy as np
+import torch
+
+from .metrics import metric
 
 
 def pool(probabilities, method, top_k, weights):
-    p = np.asarray(probabilities, dtype=float)
+    p = torch.as_tensor(probabilities, dtype=torch.float64)
     if method == "mean":
-        return p.mean(axis=0)
+        return p.mean(dim=0)
     if method == "weighted_mean":
-        if min(weights) < 0 or not sum(weights):
+        weights = p.new_tensor(weights)
+        total = weights.sum()
+        if weights.shape != (len(p),) or (weights < 0).any() or not total > 0:
             raise ValueError("Expected nonnegative weights with a positive sum")
-        return np.average(p, axis=0, weights=weights)
+        return (weights @ p) / total
     if method == "vote":
-        return np.bincount(p.argmax(axis=1), minlength=p.shape[1]) / len(p)
+        return torch.bincount(p.argmax(dim=1), minlength=p.shape[1]).to(p.dtype) / len(p)
     if method not in ("topk_mean", "max"):
         raise ValueError(f"Unknown aggregation: {method}")
     k = 1 if method == "max" else top_k
     if type(k) is not int or k < 1:
         raise ValueError("top_k must be positive")
     # Binary ranking uses the positive class. Multiclass ranks each class separately.
-    scores = np.sort(p, axis=0)[-k:].mean(axis=0)
+    k = min(k, len(p))
     if p.shape[1] == 2:
-        return np.array([1 - scores[1], scores[1]])
+        positive = p[:, 1].topk(k).values.mean()
+        return torch.stack((1 - positive, positive))
+    scores = p.topk(k, dim=0).values.mean(dim=0)
     return scores / scores.sum()
 
 
 def aggregate(records, probabilities, method, top_k, *, labeled=True):
+    probabilities = torch.as_tensor(probabilities, dtype=torch.float64)
     groups = {}
     for row, probs in zip(records, probabilities, strict=True):
         groups.setdefault(row["volume_id"], []).append((row, probs))
@@ -50,7 +57,7 @@ def aggregate(records, probabilities, method, top_k, *, labeled=True):
             if method == "weighted_mean"
             else None
         )
-        probs = pool(values, method, top_k, weights)
+        probs = pool(torch.stack(values), method, top_k, weights)
         result[key] = {
             "fold": rows[0].get("fold", ""),
             "target": target,
@@ -61,39 +68,49 @@ def aggregate(records, probabilities, method, top_k, *, labeled=True):
     return result
 
 
-def volume_metrics(volumes):
-    import torch
-    from torchmetrics.functional.classification import binary_auroc, multiclass_accuracy
-
-    labels = torch.tensor([v["target"] for v in volumes.values()])
-    p = torch.tensor(np.stack([v["probs"] for v in volumes.values()]))
-    scores = {
-        "volume_acc": multiclass_accuracy(
-            p, labels, num_classes=p.shape[1], average="micro"
-        ).item(),
-        "volume_loss": torch.nn.functional.nll_loss(p.clamp_min(1e-15).log(), labels).item(),
-    }
-    if p.shape[1] == 2 and labels.unique().numel() == 2:
-        scores["volume_auc"] = binary_auroc(p[:, 1], labels).item()
-    return scores
+def volume_scores(volumes, metrics):
+    accuracy = metric(metrics)
+    if accuracy is None:
+        return {}
+    probabilities = torch.stack([v["probs"] for v in volumes.values()]).float()
+    targets = torch.tensor([v["target"] for v in volumes.values()])
+    return {"acc": accuracy(probabilities, targets).item()}
 
 
-def evaluate_volumes(records, probabilities, scores, method, top_k, objective):
-    """Keep the optimization loss but omit slice metrics for volume-only labels."""
-    volumes = aggregate(records, probabilities.tolist(), method, top_k)
+def evaluate_volumes(records, probabilities, scores, method, top_k, metrics):
+    volumes = aggregate(records, probabilities, method, top_k)
     volume_only = all(r.get("target") in (None, "") for r in records)
     if volume_only:
-        scores = {key: value for key, value in scores.items() if key == objective}
-    return {**scores, **volume_metrics(volumes)}, volumes, volume_only
+        scores = {"loss": scores["loss"], **volume_scores(volumes, metrics)}
+    return scores, volumes, volume_only
 
 
-def validate_volumes(model, items, records, method, top_k, objective, **batch):
+def complete_batches(records, count, batch_size):
+    """Extend a validation prefix until every selected volume is complete."""
+    if count * batch_size >= len(records):
+        return count
+    last = {row["volume_id"]: i // batch_size + 1 for i, row in enumerate(records)}
+    for index, row in enumerate(records):
+        if index >= count * batch_size:
+            break
+        count = max(count, last[row["volume_id"]])
+    return count
+
+
+def validate_volumes(model, items, records, method, top_k, **batch):
     from source import engine
 
     scores, probabilities, _ = engine.valid_one_epoch(
         model, items, return_predictions=True, **batch
     )
     scores, _, _ = evaluate_volumes(
-        records[: len(probabilities)], probabilities, scores, method, top_k, objective
+        records[: len(probabilities)], probabilities, scores, method, top_k, batch.get("metrics")
     )
     return scores
+
+
+def validation_plan(records, count, batch_size, method, top_k):
+    from functools import partial
+
+    validate = partial(validate_volumes, records=records, method=method, top_k=top_k)
+    return validate, complete_batches(records, count, batch_size)

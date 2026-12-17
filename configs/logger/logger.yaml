@@ -1,0 +1,23 @@
+csv:
+  _target_: source.utils.logging.CSVLogger
+  save_dir: "${paths.output_dir}"
+  name: csv
+  prefix: ""
+
+swanlab:
+  project: "${project_name}"
+  mode: offline
+  name: null
+  workspace: null
+  log_dir: "${paths.output_dir}/swanlog"
+  tags: "${tags}"
+  job_type: "${task_name}"
+
+wandb:
+  project: "${project_name}"
+  save_dir: "${paths.output_dir}"
+  offline: false
+  id: null
+  group: ""
+  tags: "${tags}"
+  job_type: "${task_name}"

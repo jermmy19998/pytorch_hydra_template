@@ -1,36 +1,35 @@
 """Read samples directly from fold.csv in manifest order."""
 
+import random
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import torch
-from hydra.utils import call as initialize
 from PIL import Image
 from torch.utils.data import Dataset
-from torchvision.transforms import v2
-from torchvision.transforms.v2 import functional as F
+
+from configs import instantiate
 
 from .io import digest, training_rows
-from .transforms import (
-    grayscale_transforms,
-    resize_input,
-    train_transform,
-    valid_transform,
-    validate_input,
-)
+from .transforms import train_transform, valid_transform
 
 
 class FoldDataset(Dataset):
     """Read classification images and integer labels in CSV order."""
 
-    def __init__(self, rows, data, *, transform=None, pool=None, predict=False):
-        self.records = list(rows.values())
+    def __init__(self, rows, data, *, transform, pool=None, predict=False):
+        if data.input_type not in ("2d", "rgb"):
+            raise ValueError("FoldDataset expects data.input_type=2d or rgb")
+        self.mode = "RGB" if data.input_type == "rgb" else "L"
         self.dataset = pool
-        self.indices = list(rows)
-        self.transform = None if isinstance(transform, v2.Identity) else transform
+        self.transform = transform
         self.predict = predict
+        if rows is None:
+            self.indices = range(len(pool))
+            return
+        self.records = list(rows.values())
+        self.indices = list(rows)
         if pool is not None:
             for idx, row in rows.items():
                 if (
@@ -45,32 +44,26 @@ class FoldDataset(Dataset):
             return
         if not all(row.get("filepath") for row in self.records):
             raise ValueError("Expected a filepath for each image")
-        validate_input(data)
-        self.kind, self.size = data.input_type, data.image_size
         if not predict:
             self.labels = [self.target(row) for row in self.records]
-        self.normalize = None
-        if self.kind == "rgb":
-            self.normalize = initialize(data.transforms.rgb, _convert_="all")
-        elif self.kind != "3d":
-            self.grayscale = grayscale_transforms(data.transforms)
-        self.context = {}
-        if self.kind == "2.5d":
-            self.context = neighbors(self.records)
 
     def __len__(self):
-        return len(self.records)
+        return len(self.indices)
 
     def __getitem__(self, index):
         if self.dataset is not None:
-            x, y = self.dataset[self.indices[index]]
+            image, y = self.dataset[self.indices[index]]
+            image = np.array(image)
         else:
-            row = self.records[index]
-            x = resize_input(self.read(row), self.size, self.normalize)
-            if self.predict:
-                return self.transform(x) if self.transform else x
-            y = self.labels[index]
-        return self.transform(x, y) if self.transform else (x, y)
+            image = self.read(self.records[index])
+            if not self.predict:
+                y = self.labels[index]
+
+        # Use the worker's Python RNG, restored by checkpoints for single-process loaders.
+        seed = random.getrandbits(64)
+        self.transform.set_random_state(np.random.default_rng(seed), random.Random(seed))
+        x = self.transform(image=image)["image"]
+        return x if self.predict else (x, y)
 
     def target(self, row):
         label = row.get("target")
@@ -81,31 +74,26 @@ class FoldDataset(Dataset):
         return int(label)
 
     def read(self, row):
-        if self.kind == "rgb":
-            with Image.open(row["filepath"]) as image:
-                return F.to_dtype(F.to_image(image.convert("RGB")), torch.float32, scale=True)
-
-        if self.kind == "3d":
-            return torch.from_numpy(volume(row))[None]
-        channels = []
-        for sample in self.context.get(row["sample_id"], (row,)):
-            image = plane(sample)
-            if image.dtype != np.uint8:
-                image = image.astype(np.float32)
-            channels.append(self.grayscale(image).float())
-        return torch.cat(channels) if self.context else channels[0]
+        path = Path(row["filepath"])
+        if path.suffix.lower() == ".npy":
+            image = np.load(path, allow_pickle=False)
+            if image.ndim != 2:
+                raise ValueError(f"Expected a 2D array in {path}")
+            return image if image.dtype == np.uint8 else image.astype(np.float32, copy=False)
+        with Image.open(path) as image:
+            return np.array(image.convert(self.mode))
 
 
 def dataset_constructor(data, rows, *, predict=False):
     """Bind the example dataset's optional indexed source only when it is selected."""
-    dataset = initialize(data.dataset, _partial_=True)
+    dataset = instantiate(data.dataset, _partial_=True)
     if dataset.func is not FoldDataset:
         return dataset
     pool = None
     if not predict and not any(row.get("filepath") for row in rows.values()):
-        pool = initialize(data.indexed_dataset, _partial_=True)(
-            data.data_dir, train=True, transform=grayscale_transforms(data.transforms)
-        )
+        if not data.get("indexed_dataset"):
+            raise ValueError("Provide filepath in the CSV or configure data.indexed_dataset")
+        pool = instantiate(data.indexed_dataset, _partial_=True)(data.data_dir, train=True)
     return partial(dataset, data=data, pool=pool)
 
 
@@ -134,51 +122,3 @@ def build_datasets(data, fold, rows=None, *, manifest_hash=None):
             "image_size": list(size) if hasattr(size, "__iter__") else size,
         },
     )
-
-
-def volume(row):
-    path = Path(row["filepath"])
-    if path.name.lower().endswith((".nii", ".nii.gz")):
-        import nibabel as nib
-
-        array = nib.load(path).get_fdata(dtype=np.float32).transpose(2, 1, 0)
-    else:
-        array = np.load(path, allow_pickle=False)
-    if array.ndim != 3:
-        raise ValueError(f"Expected a 3D volume: {path}")
-    return np.ascontiguousarray(array, dtype=np.float32)
-
-
-def plane(row):
-    path = Path(row["filepath"])
-    if path.suffix.lower() == ".npy":
-        data = np.load(path, mmap_mode="r", allow_pickle=False)
-        if data.ndim == 2:
-            return np.array(data)
-        return np.array(data[int(row["slice_id"])])
-    if path.name.lower().endswith((".nii", ".nii.gz")):
-        return volume(row)[int(row["slice_id"])]
-    with Image.open(path) as image:
-        return np.array(image.convert("L"))
-
-
-def stacks(records):
-    groups = {}
-    for row in records:
-        groups.setdefault(row["volume_id"], []).append(row)
-    for key, group in groups.items():
-        group.sort(key=lambda r: int(r["slice_id"]))
-        if len({int(r["slice_id"]) for r in group}) != len(group):
-            raise ValueError(f"Duplicate slice_id in {key}")
-        if len({r.get("fold") for r in group}) > 1:
-            raise ValueError(f"Volume {key} crosses folds")
-    return groups
-
-
-def neighbors(records):
-    result = {}
-    for group in stacks(records).values():
-        padded = [group[0], *group, group[-1]]
-        for i, row in enumerate(group):
-            result[row["sample_id"]] = padded[i : i + 3]
-    return result

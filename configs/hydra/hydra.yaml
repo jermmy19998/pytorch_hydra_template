@@ -1,0 +1,29 @@
+cli:
+  defaults:
+    - _self_
+    - override job_logging: disabled
+
+  run:
+    dir: .
+  output_subdir: null
+
+logging:
+  defaults:
+    - _self_
+    - override hydra_logging: colorlog
+    - override job_logging: colorlog
+
+  run:
+    dir: "${paths.log_dir}/${oc.select:run_id,${task_name}_${now:%Y%m%d_%H%M%S_%f}}"
+
+  sweep:
+    dir: "${paths.log_dir}/sweep_${now:%Y%m%d_%H%M%S_%f}"
+    subdir: "${hydra.job.num}_${oc.select:run_id,${now:%Y%m%d_%H%M%S_%f}}"
+
+  job_logging:
+    formatters:
+      simple:
+        class: source.utils.console.JobFormatter
+    handlers:
+      file:
+        filename: "${hydra.runtime.output_dir}/${task_name}.log"

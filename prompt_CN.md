@@ -33,7 +33,7 @@
 除此之外，需要检查：
 
 - `configs/train.yaml`
-- `configs/base.yaml`
+- `configs/data/data.yaml`
 - 当前任务直接涉及的 `source/` 代码
 - 与当前任务直接相关的现有实现
 
@@ -134,7 +134,7 @@ project/
 #### 配置文件
 
 - `configs/train.yaml`
-- `configs/base.yaml`
+- `configs/data/data.yaml`
 
 允许：
 
@@ -177,7 +177,7 @@ project/
 
 #### Model
 
-- `source/models/model.py`
+- `source/models/volume_classifier.py`
 - `source/models/components/`
 
 允许：
@@ -198,8 +198,9 @@ project/
 
 #### Loss 和 Metrics
 
-优先在 `configs/train.yaml` 的 `groups.loss` 和 `groups.metric` 配置现有组件。
+优先在 `configs/loss/` 和 `configs/metric/` 配置现有组件，通过 `configs/train.yaml` 的 `defaults` 选择。
 
+- `source/engine/loss.py`
 - `source/engine/metrics.py`
 
 允许：
@@ -306,8 +307,7 @@ project/
 
 - `source/engine/callbacks.py`
 - `source/engine/checkpoint.py`
-- `source/engine/loggers.py`
-- `source/engine/optimizer.py`
+- `source/engine/averaging.py`
 - `source/engine/scheduler.py`
 - `source/engine/aggregation.py`
 
@@ -533,11 +533,12 @@ project/
 允许修改：
 
 - `configs/train.yaml`
-- `configs/base.yaml`
+- `configs/data/data.yaml`
 - `source/dataset/dataset.py`
 - `source/dataset/transforms.py`
-- `source/models/model.py`
+- `source/models/volume_classifier.py`
 - `source/models/components/`
+- `source/engine/loss.py`
 - `source/engine/metrics.py`
 - `source/engine/engine.py`（必要时）
 - `source/gen_fold.py`

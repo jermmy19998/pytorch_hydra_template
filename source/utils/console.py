@@ -1,18 +1,20 @@
 import logging
-import warnings
 from collections.abc import Sequence
 from pathlib import Path
 
 import rich
 import rich.syntax
 import rich.tree
-from hydra.core.hydra_config import HydraConfig
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf
 from rich.console import Console
-from rich.prompt import Prompt
 from rich.text import Text
 
-log = logging.getLogger(__name__)
+
+class JobFormatter(logging.Formatter):
+    def format(self, record):
+        if record.name == "grayai.callbacks.logging":
+            return record.getMessage()
+        return super().format(record)
 
 
 def job_log_handler():
@@ -27,25 +29,8 @@ def job_log_handler():
     )
 
 
-def print_report(content, *, console=None, soft_wrap=False):
-    """Mirror permanent Rich output to the job log without terminal control codes."""
-    console = console or rich.get_console()
-    console.print(content, soft_wrap=soft_wrap)
-    handler = job_log_handler()
-    if handler is None:
-        return
-    handler.acquire()
-    try:
-        plain = Console(
-            file=handler.stream, width=console.width, force_terminal=False, color_system=None
-        )
-        plain.print(content, soft_wrap=soft_wrap)
-    finally:
-        handler.release()
-
-
 def print_config_tree(
-    cfg: DictConfig,
+    config: DictConfig,
     print_order: Sequence[str] = (
         "data",
         "model",
@@ -53,7 +38,6 @@ def print_config_tree(
         "logger",
         "trainer",
         "paths",
-        "extras",
     ),
     resolve: bool = False,
     save_to_file: bool = False,
@@ -63,19 +47,12 @@ def print_config_tree(
         Text("CONFIG", style="bold bright_yellow"), style="bright_white", guide_style="bright_cyan"
     )
 
-    queue = []
-    for field in print_order:
-        if field in cfg:
-            queue.append(field)
-        else:
-            log.warning(
-                f"Field '{field}' not found in config. Skipping '{field}' config printing..."
-            )
-    queue.extend(field for field in cfg if field not in print_order)
+    queue = [field for field in print_order if field in config]
+    queue.extend(field for field in config if field != "hydra" and field not in print_order)
     for field in queue:
         branch = tree.add(Text(field, style="bold bright_cyan"))
 
-        config_group = cfg[field]
+        config_group = config[field]
         if isinstance(config_group, DictConfig):
             branch_content = OmegaConf.to_yaml(config_group, resolve=resolve)
         else:
@@ -87,38 +64,16 @@ def print_config_tree(
             )
         )
 
-    print_report(tree)
+    console = rich.get_console()
+    console.print(tree)
+    handler = job_log_handler()
+    if handler:
+        handler.acquire()
+        try:
+            Console(file=handler.stream, width=console.width, color_system=None).print(tree)
+        finally:
+            handler.release()
 
     if save_to_file:
-        with open(Path(cfg.paths.output_dir, "config_tree.log"), "w") as file:
+        with open(Path(config.paths.output_dir, "config_tree.log"), "w") as file:
             rich.print(tree, file=file)
-
-
-def enforce_tags(cfg: DictConfig, save_to_file: bool = False) -> None:
-    """Prompt for missing tags outside multirun mode."""
-    if not cfg.get("tags"):
-        if "id" in HydraConfig().cfg.hydra.job:
-            raise ValueError("Specify tags before launching a multirun!")
-
-        log.warning("No tags provided in config. Prompting user to input tags...")
-        tags = Prompt.ask("Enter a list of comma separated tags", default="dev")
-        tags = [t.strip() for t in tags.split(",") if t != ""]
-
-        with open_dict(cfg):
-            cfg.tags = tags
-
-        log.info(f"Tags: {cfg.tags}")
-
-    if save_to_file:
-        with open(Path(cfg.paths.output_dir, "tags.log"), "w") as file:
-            rich.print(cfg.tags, file=file)
-
-
-def extras(cfg):
-    options = cfg.get("extras") or {}
-    if options.get("ignore_warnings"):
-        warnings.filterwarnings("ignore")
-    if options.get("enforce_tags"):
-        enforce_tags(cfg, save_to_file=True)
-    if options.get("print_config"):
-        print_config_tree(cfg, resolve=True, save_to_file=True)

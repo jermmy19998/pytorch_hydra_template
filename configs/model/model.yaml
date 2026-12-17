@@ -1,0 +1,25 @@
+dense:
+  _target_: source.models.model.SimpleDenseNet
+  input_size: "${cv.flat_size:${data.in_chans},${data.image_size}}"
+  lin1_size: 64
+  lin2_size: 128
+  lin3_size: 64
+  output_size: "${oc.select:training.num_classes,${oc.select:num_classes}}"
+
+mobilenetv3_small_050:
+  _target_: timm.create_model
+  model_name: mobilenetv3_small_050
+  pretrained: false
+  in_chans: "${data.in_chans}"
+  num_classes: "${oc.select:training.num_classes,${oc.select:num_classes}}"
+
+resnet18:
+  _target_: timm.create_model
+  model_name: resnet18
+  pretrained: true
+  in_chans: "${data.in_chans}"
+  num_classes: "${oc.select:training.num_classes,${oc.select:num_classes}}"
+
+volume:
+  _target_: source.models.model.VolumeClassifier
+  num_classes: "${oc.select:training.num_classes,${oc.select:num_classes}}"

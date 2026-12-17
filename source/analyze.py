@@ -1,31 +1,31 @@
 """Load held-out predictions into a temporary local FiftyOne dataset."""
 
-import os
+import sys
 from pathlib import Path
 
 import hydra
-import rootutils
 
-if (Path(__file__).resolve().parents[1] / ".project-root").is_file():
-    rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
-else:
-    os.environ.setdefault("PROJECT_ROOT", str(Path.cwd()))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from configs import CONFIG_DIR
-from source.dataset.io import fold_id, read_evaluation, read_rows
+from configs import CONFIG_DIR, EXECUTION_WHITELIST, instantiate
+from source.dataset.io import check_groups, check_prediction, fold_id, read_evaluation, read_rows
 
 
 def volume_rows(root, rows):
-    from source.dataset.dataset import stacks
-
+    check_groups(rows)
     predictions = read_rows(root / "oof_volume.csv", {"sample_id": "volume_id"})
-    images = {
-        str(key): dict(
-            slices[len(slices) // 2],
-            target=slices[0].get("volume_target") or slices[0].get("target"),
-        )
-        for key, slices in stacks(rows.values()).items()
-    }
+    groups = {}
+    for row in rows.values():
+        group = groups.setdefault(row["volume_id"], {})
+        index = int(row["slice_id"])
+        if index in group:
+            raise ValueError(f"Duplicate slice_id in volume {row['volume_id']}")
+        group[index] = row
+    images = {}
+    for key, group in groups.items():
+        row = group[sorted(group)[len(group) // 2]]
+        images[str(key)] = dict(row, target=row.get("volume_target") or row.get("target"))
     return images, predictions
 
 
@@ -42,57 +42,59 @@ def error_view(dataset):
     return dataset.match(~F("oof")).sort_by("prediction.confidence", reverse=True)
 
 
-def load_oof(cfg):
-    if not cfg.cv_dir:
+def load_oof(config):
+    if not config.cv_dir:
         raise ValueError("Set cv_dir to a training run with OOF predictions")
-    root = Path(cfg.cv_dir).expanduser()
+    root = Path(config.cv_dir).expanduser()
     settings, rows = read_evaluation(root, required=True)
-    if cfg.level == "volume":
+    if settings.get("task") != "classification":
+        raise ValueError("Expected a classification run")
+    if config.level == "volume":
         rows, predictions = volume_rows(root, rows)
-    elif cfg.level == "sample":
+    elif config.level == "sample":
         predictions = read_rows(root / "oof.csv")
     else:
         raise ValueError("Use level=sample or level=volume for volume classification")
     selected = []
+    selected_fold = fold_id(config.fold) if config.fold is not None else None
     for idx, pred in predictions.items():
-        if cfg.fold is not None and pred["fold"] != fold_id(cfg.fold):
+        if selected_fold is not None and pred["fold"] != selected_fold:
             continue
-        row = rows.get(str(idx) if cfg.level == "volume" else idx)
-        if not row or row["fold"] != pred["fold"]:
-            raise ValueError(f"Unknown sample or mismatched fold: {idx}")
-        if "filepath" in pred and pred["filepath"] != row.get("filepath"):
-            raise ValueError(f"Mismatched filepath: {idx}")
+        row = rows.get(str(idx) if config.level == "volume" else idx)
         if not pred.get("target"):
             raise ValueError("Missing slice labels; use level=volume")
-        if row.get("target") and int(pred["target"]) != int(row["target"]):
-            raise ValueError(f"Mismatched target: {idx}")
+        check_prediction(idx, row, pred)
+        if "filepath" in pred and pred["filepath"] != row.get("filepath"):
+            raise ValueError(f"Mismatched filepath: {idx}")
         selected.append({**row, **pred})
     if not selected:
         raise ValueError("No OOF predictions for this fold")
     return settings, selected
 
 
-def samples(fo, rows, data_dir):
+def samples(fo, rows, config):
     pool = None
     for row in rows:
         idx = row["sample_id"]
         path = row.get("filepath")
         if not path:
-            from torchvision.datasets import MNIST
-
             if pool is None:
-                pool = MNIST(data_dir, train=True)
+                if not config.get("indexed_dataset"):
+                    raise ValueError("Provide filepath or configure indexed_dataset for review")
+                pool = instantiate(config.indexed_dataset, _partial_=True)(
+                    config.data_dir, train=True
+                )
             if (
                 not isinstance(idx, int)
                 or not 0 <= idx < len(pool)
                 or int(pool.targets[idx]) != float(row["target"])
             ):
-                raise ValueError(f"Invalid MNIST sample: {idx}")
-            path = Path(data_dir) / "analysis_cache" / f"{idx}.png"
+                raise ValueError(f"Invalid indexed sample: {idx}")
+            path = Path(config.data_dir) / "analysis_cache" / f"{idx}.png"
             path.parent.mkdir(exist_ok=True)
             pool[idx][0].save(path)
-        if str(path).lower().endswith((".npy", ".nii", ".nii.gz")):
-            raise ValueError("FiftyOne review requires 2D image files, not raw volumes")
+        if str(path).lower().endswith(".npy"):
+            raise ValueError("FiftyOne review requires image files")
         sample = fo.Sample(filepath=str(path), source_id=str(idx), fold=str(row["fold"]))
         for field in ("volume_id", "slice_id", "group_id"):
             if row.get(field):
@@ -101,8 +103,8 @@ def samples(fo, rows, data_dir):
         yield sample
 
 
-def analyze(cfg):
-    _, rows = load_oof(cfg)
+def analyze(config):
+    _, rows = load_oof(config)
     try:
         import fiftyone as fo
     except ModuleNotFoundError as exc:
@@ -112,28 +114,30 @@ def analyze(cfg):
 
     dataset = fo.Dataset(persistent=False)
     try:
-        dataset.add_samples(samples(fo, rows, cfg.paths.data_dir))
+        dataset.add_samples(samples(fo, rows, config))
         metrics = dataset.evaluate_classifications(
             "prediction", gt_field="ground_truth", eval_key="oof"
         ).metrics()
         print(metrics)
-        mode = getattr(cfg, "mode", "errors")
+        mode = getattr(config, "mode", "errors")
         if mode not in ("errors", "all"):
             raise ValueError("Use mode=errors or mode=all")
         view = error_view(dataset) if mode == "errors" else dataset.view()
         print(f"{mode}: {len(view)}/{len(dataset)} samples")
-        if not cfg.launch:
+        if not config.launch:
             print("First sample IDs:", view.limit(10).values("source_id"))
         else:
-            fo.launch_app(view, address="127.0.0.1", port=cfg.port).wait()
+            fo.launch_app(view, address="127.0.0.1", port=config.port).wait()
         return metrics
     finally:
         dataset.delete()
 
 
-@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="analyze")
-def main(cfg):
-    analyze(cfg)
+@hydra.main(
+    config_path=str(CONFIG_DIR), config_name="analyze", execution_whitelist=EXECUTION_WHITELIST
+)
+def main(config):
+    analyze(config)
 
 
 if __name__ == "__main__":

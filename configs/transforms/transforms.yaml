@@ -1,0 +1,33 @@
+_shared_:
+  resize:
+    _target_: albumentations.Resize
+    height: "${oc.select:data.image_size.0,${data.image_size}}"
+    width: "${oc.select:data.image_size.1,${data.image_size}}"
+
+  train:
+    _target_: albumentations.Compose
+    transforms:
+      - _target_: albumentations.HorizontalFlip
+        p: 0.0
+      - _target_: albumentations.VerticalFlip
+        p: 0.0
+      - "${...resize}"
+      - "${...normalize}"
+      - _target_: albumentations.pytorch.ToTensorV2
+
+  valid:
+    _target_: albumentations.Compose
+    transforms:
+      - "${...resize}"
+      - "${...normalize}"
+      - _target_: albumentations.pytorch.ToTensorV2
+
+images:
+  normalize:
+    _target_: albumentations.ToFloat
+
+mnist:
+  normalize:
+    _target_: albumentations.Normalize
+    mean: [0.1307]
+    std: [0.3081]

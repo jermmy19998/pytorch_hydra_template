@@ -1,45 +1,44 @@
 """Reusable loader construction, worker seeds and sampling."""
 
-import random
 from itertools import islice
 
-import numpy as np
 import torch
-from hydra.utils import call as initialize
+
+from configs import instantiate
 
 
-def seed_worker(worker_id: int) -> None:
-    """Use the worker seed assigned by PyTorch, including its high bits."""
-    seed = torch.initial_seed()
-    random.seed(seed)
-    np.random.seed(np.random.SeedSequence(seed).generate_state(4))
-
-
-def set_loader_epoch(loader, epoch: int) -> None:
+def set_loader_epoch(loader, epoch: int, *, seed=None) -> None:
     """Reconstruct the same shuffle and worker streams after an epoch-boundary resume."""
-    if hasattr(loader.sampler, "set_epoch"):
+    if hasattr(loader, "set_epoch"):
+        loader.set_epoch(epoch)
+    elif hasattr(loader.sampler, "set_epoch"):
         loader.sampler.set_epoch(epoch)
-    if hasattr(loader, "epoch_seed"):
-        loader.generator.manual_seed((loader.epoch_seed + epoch) % 2**64)
+    # Accelerate rebuilds the loader without its original epoch_seed attribute.
+    base = getattr(loader, "epoch_seed", seed)
+    if base is not None and loader.generator is not None:
+        loader.generator.manual_seed((base + epoch) % 2**64)
 
 
 def build_loader(dataset, data, *, seed=None, train=False):
-    batch_size = data.batch_size
-    local_count = len(dataset)
-    drop_tail = train and local_count > 1 and local_count % batch_size == 1
-    stream = 0 if train else 1
-    base = ((seed or 0) + stream * 1_000_003) % 2**64
-    loader = initialize(data.loader, _partial_=True)(
-        dataset,
-        batch_size=batch_size,
-        shuffle=train,
-        drop_last=drop_tail,
-        generator=torch.Generator().manual_seed(base) if seed is not None else None,
-        worker_init_fn=seed_worker if seed is not None else None,
-        num_workers=data.num_workers,
-        pin_memory=data.pin_memory,
-    )
+    options = {}
+    if train:
+        # Avoid a final singleton batch for models using BatchNorm.
+        singleton = len(dataset) > 1 and len(dataset) % data.batch_size == 1
+        options["drop_last"] = data.loader.get("drop_last", singleton)
+    elif data.loader.get("drop_last"):
+        options["drop_last"] = False
+    if seed is not None:
+        base = (seed if train else seed + 1_000_003) % 2**64
+        options["generator"] = torch.Generator().manual_seed(base)
 
+    loader = instantiate(data.loader, _partial_=True)(
+        dataset,
+        batch_size=data.batch_size,
+        shuffle=train,
+        num_workers=data.num_workers,
+        pin_memory=data.get("pin_memory", False),
+        **options,
+    )
     if seed is not None:
         loader.epoch_seed = base
     return loader
@@ -48,7 +47,7 @@ def build_loader(dataset, data, *, seed=None, train=False):
 def build_loaders(data, split, *, seed=None, overfit=False):
     batch_size = data.batch_size
     if overfit:
-        fixed = initialize(data.loader, _partial_=True)(
+        fixed = instantiate(data.loader, _partial_=True)(
             split.train,
             batch_size=batch_size,
         )
@@ -75,6 +74,6 @@ def batch_limit(options, stage):
     )
 
 
-def batches(loader, count, progress, label):
+def batches(loader, count, progress, stage):
     items = islice(loader, count)
-    return progress.wrap(items, count, label) if progress else items
+    return progress.wrap(items, count, stage) if progress else items

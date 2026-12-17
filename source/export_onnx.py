@@ -1,20 +1,19 @@
 """Export a native checkpoint as weights, TorchScript or a dynamic-batch ONNX model."""
 
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import hydra
-import rootutils
 import torch
 from omegaconf import OmegaConf
 
-ROOT = Path(__file__).resolve().parents[1]
-if (ROOT / ".project-root").is_file():
-    rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from configs import CONFIG_DIR, PRESETS
+from configs import CONFIG_DIR, EXECUTION_WHITELIST
 from source.engine.checkpoint import load_weights
-from source.utils.runtime import build_model
+from source.models.model import build_model
 
 
 def export_onnx(model, path, shape):
@@ -47,7 +46,7 @@ def export_onnx(model, path, shape):
 
 def export_model(model, checkpoint, output, shape=(1, 28, 28)):
     output = Path(output)
-    if output.exists() or output.resolve() == Path(checkpoint).resolve():
+    if output.exists() or output.is_symlink():
         raise FileExistsError(f"Refusing to overwrite {output}")
     model.cpu().eval()
     load_weights(model, checkpoint)
@@ -60,6 +59,8 @@ def export_model(model, checkpoint, output, shape=(1, 28, 28)):
             case ".torchscript":
                 torch.jit.script(model).save(str(path))
             case ".onnx":
+                if shape is None:
+                    raise ValueError("Set shape when data.image_size is null")
                 export_onnx(model, path, shape)
             case _:
                 raise ValueError("Expected .pt, .pth, .torchscript or .onnx")
@@ -86,18 +87,20 @@ def model_config(path):
             for item in node:
                 visit(item, trusted=trusted)
 
-    visit(PRESETS["groups"]["model"], trusted=True)
+    visit(OmegaConf.to_container(OmegaConf.load(CONFIG_DIR / "model/model.yaml")), trusted=True)
     resolved = OmegaConf.to_container(model, resolve=True)
     visit(resolved)
     return OmegaConf.create(resolved)
 
 
-@hydra.main(version_base="1.3", config_path=str(CONFIG_DIR), config_name="export")
-def main(cfg):
-    target = model_config(cfg.config) if cfg.config else cfg.model
+@hydra.main(
+    config_path=str(CONFIG_DIR), config_name="export", execution_whitelist=EXECUTION_WHITELIST
+)
+def main(config):
+    target = model_config(config.config) if config.config else config.model
     model = build_model(target, restore=True)
-    export_model(model, cfg.checkpoint, cfg.output, cfg.shape)
-    print(f"Exported {Path(cfg.output).resolve()}")
+    export_model(model, config.checkpoint, config.output, config.shape)
+    print(f"Exported {Path(config.output).resolve()}")
 
 
 if __name__ == "__main__":

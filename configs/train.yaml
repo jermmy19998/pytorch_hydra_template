@@ -1,301 +1,80 @@
 defaults:
-  - data: default
-  - model: default
-  - trainer: default
-  - optimizer: adam
-  - scheduler: plateau
+  - data: images
+  - transforms: images
+  - model: mobilenetv3_small_050
+
+  - optimizer: adamw
+  - scheduler: cosine
   - loss: cross_entropy
   - metric: accuracy
-  - callbacks: default
-  - logger: null
-  - paths: default
-  - extras: default
-  - runtime: default
+
+  - callbacks: [early_stopping, model_checkpoint]
+  - logger: csv
+
+  - paths: project
+  - hydra: logging
   - _self_
-  - experiment: null
-  - optional local: default
-  - hydra: default
 
-seed: 42
-fold: all
-epochs: 10
-batch_size: 128
-workers: 0
-lr: 0.001
-num_classes: 10
+training:
+  seed: 42
+  fold: all
+  epochs: 10
+  num_classes: 10
+  batch_size: 128
+  num_workers: 0
+  lr: 0.001
+  weight_decay: null  # Use the selected optimizer's default.
+  ema: false
+  ema_decay: 0.999
+  swa: false
+  swa_start: 1
 
-transforms:
-  grayscale:
-    _target_: torchvision.transforms.v2.Normalize
-    mean:
-      - 0.1307
-    std:
-      - 0.3081
-  rgb:
-    _target_: torchvision.transforms.v2.Identity
-  train:
-    _target_: torchvision.transforms.v2.Compose
-    transforms:
-      - _target_: torchvision.transforms.v2.RandomHorizontalFlip
-        p: 0.0
-      - _target_: torchvision.transforms.v2.RandomVerticalFlip
-        p: 0.0
-  valid:
-    _target_: torchvision.transforms.v2.Identity
+# Fold generation
+gen_fold:
+  input: null
+  output: null
+  images: null
+  strategy: auto
+  num_folds: 5
+  overwrite: false
 
-groups:
-  model:
-    default:
-      _target_: timm.create_model
-      model_name: mobilenetv3_small_050
-      pretrained: false
-      in_chans: 1
-      num_classes: "${oc.select:num_classes,10}"
+# Resume and save
+ckpt_path: null
+strict_resume: true
+hash_files: false
+snapshot: true
+output_policy: error
 
-    dense:
-      _target_: source.models.components.simple_dense_net.SimpleDenseNet
-      input_size: 784
-      lin1_size: 64
-      lin2_size: 128
-      lin3_size: 64
-      output_size: "${num_classes}"
+# Validation and out-of-fold predictions
+oof: true
+aggregation: none
+top_k: 5
 
-    volume:
-      _target_: source.models.model.VolumeClassifier
-      num_classes: "${oc.select:num_classes,10}"
+trainer:
+  accelerator: auto
+  precision: 32
+  compile: false
+  deterministic: false
+  benchmark: false
+  accumulate_grad_batches: 1
+  gradient_clip_val: null
+  check_finite: true
 
-  trainer:
-    default:
-      accelerator: auto
-      precision: 32
-      min_epochs: 1
-      max_epochs: "${epochs}"
-      default_root_dir: "${paths.output_dir}"
-      compile: false
-      deterministic: false
-      benchmark: false
-      accumulate_grad_batches: 1
-      gradient_clip_val: null
-      check_finite: true
-      check_val_every_n_epoch: 1
-      val_check_interval: 1.0
-      limit_train_batches: 1.0
-      limit_val_batches: 1.0
-      overfit_batches: 0
-      fast_dev_run: false
-      detect_anomaly: false
-      profiler: null
+  check_val_every_n_epoch: 1
+  val_check_interval: 1.0
 
-    cpu:
-      accelerator: cpu
-      precision: 32
-      min_epochs: 1
-      max_epochs: "${epochs}"
-      default_root_dir: "${paths.output_dir}"
-      compile: false
-      deterministic: false
-      benchmark: false
-      accumulate_grad_batches: 1
-      gradient_clip_val: null
-      check_finite: true
-      check_val_every_n_epoch: 1
-      val_check_interval: 1.0
-      limit_train_batches: 1.0
-      limit_val_batches: 1.0
-      overfit_batches: 0
-      fast_dev_run: false
-      detect_anomaly: false
-      profiler: null
+  limit_train_batches: 1.0
+  limit_val_batches: 1.0
+  overfit_batches: 0
+  fast_dev_run: false
 
-    gpu:
-      accelerator: gpu
-      precision: 32
-      min_epochs: 1
-      max_epochs: "${epochs}"
-      default_root_dir: "${paths.output_dir}"
-      compile: false
-      deterministic: false
-      benchmark: false
-      accumulate_grad_batches: 1
-      gradient_clip_val: null
-      check_finite: true
-      check_val_every_n_epoch: 1
-      val_check_interval: 1.0
-      limit_train_batches: 1.0
-      limit_val_batches: 1.0
-      overfit_batches: 0
-      fast_dev_run: false
-      detect_anomaly: false
-      profiler: null
+  detect_anomaly: false
+  log_epoch_time: false
 
-    mps:
-      accelerator: mps
-      precision: 32
-      min_epochs: 1
-      max_epochs: "${epochs}"
-      default_root_dir: "${paths.output_dir}"
-      compile: false
-      deterministic: false
-      benchmark: false
-      accumulate_grad_batches: 1
-      gradient_clip_val: null
-      check_finite: true
-      check_val_every_n_epoch: 1
-      val_check_interval: 1.0
-      limit_train_batches: 1.0
-      limit_val_batches: 1.0
-      overfit_batches: 0
-      fast_dev_run: false
-      detect_anomaly: false
-      profiler: null
-
-  optimizer:
-    adam:
-      _target_: torch.optim.Adam
-      lr: "${lr}"
-      weight_decay: 0.0
-
-    adamw:
-      _target_: torch.optim.AdamW
-      lr: "${lr}"
-      weight_decay: 0.01
-
-  scheduler:
-    plateau:
-      _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
-      interval: epoch
-      warmup_epochs: 0
-      warmup_lr: 0.000001
-      min_lr: 0.0
-      monitor: val/loss
-      mode: min
-      factor: 0.1
-      patience: 10
-
-    cosine:
-      _target_: torch.optim.lr_scheduler.CosineAnnealingLR
-      T_max: "${trainer.max_epochs}"
-      interval: epoch
-      warmup_epochs: 0
-      warmup_lr: 0.000001
-      min_lr: 0.0
-
-  loss:
-    cross_entropy:
-      _target_: torch.nn.CrossEntropyLoss
-      label_smoothing: 0.0
-
-  metric:
-    accuracy:
-      monitor: val/acc
-      mode: max
-      metrics:
-        acc:
-          _target_: torchmetrics.classification.MulticlassAccuracy
-          average: micro
-
-    loss:
-      monitor: val/loss
-      mode: min
-      metrics:
-        acc:
-          _target_: torchmetrics.classification.MulticlassAccuracy
-          average: micro
-
-    volume_acc:
-      monitor: val/volume_acc
-      mode: max
-      metrics:
-        acc:
-          _target_: torchmetrics.classification.MulticlassAccuracy
-          average: micro
-
-    volume_auc:
-      monitor: val/volume_auc
-      mode: max
-      metrics:
-        acc:
-          _target_: torchmetrics.classification.MulticlassAccuracy
-          average: micro
-
-    volume_loss:
-      monitor: val/volume_loss
-      mode: min
-      metrics:
-        acc:
-          _target_: torchmetrics.classification.MulticlassAccuracy
-          average: micro
-
-  callbacks:
-    model_checkpoint:
-      model_checkpoint:
-        _target_: source.engine.callbacks.ModelCheckpoint
-        dirpath: "${paths.output_dir}/checkpoints"
-        filename: best
-        monitor: "${metric.monitor}"
-        mode: "${metric.mode}"
-        save_top_k: 1
-        save_last: true
-        save_weights_only: false
-        every_n_epochs: 1
-        keep_last_n: null
-        auto_insert_metric_name: false
-        verbose: false
-
-    early_stopping:
-      early_stopping:
-        _target_: source.engine.callbacks.EarlyStopping
-        monitor: "${metric.monitor}"
-        mode: "${metric.mode}"
-        patience: 100
-        min_delta: 0.0
-        strict: true
-        check_finite: true
-        stopping_threshold: null
-        divergence_threshold: null
-        check_on_train_epoch_end: null
-        verbose: false
-
-    model_summary:
-      model_summary:
-        _target_: source.engine.callbacks.RichModelSummary
-        max_depth: 1
-
-    rich_progress_bar:
-      rich_progress_bar:
-        _target_: source.engine.callbacks.RichProgressBar
-        live: true
-
-    default:
-      rich_progress_bar:
-        _target_: source.engine.callbacks.RichProgressBar
-        live: true
-      model_summary:
-        _target_: source.engine.callbacks.RichModelSummary
-        max_depth: 1
-      early_stopping:
-        _target_: source.engine.callbacks.EarlyStopping
-        monitor: "${metric.monitor}"
-        mode: "${metric.mode}"
-        patience: 100
-        min_delta: 0.0
-        strict: true
-        check_finite: true
-        stopping_threshold: null
-        divergence_threshold: null
-        check_on_train_epoch_end: null
-        verbose: false
-      model_checkpoint:
-        _target_: source.engine.callbacks.ModelCheckpoint
-        dirpath: "${paths.output_dir}/checkpoints"
-        filename: best
-        monitor: "${metric.monitor}"
-        mode: "${metric.mode}"
-        save_top_k: 1
-        save_last: true
-        save_weights_only: false
-        every_n_epochs: 1
-        keep_last_n: null
-        auto_insert_metric_name: false
-        verbose: false
-    none: {}
+# Run metadata
+task_name: train
+run_id: "${now:%Y%m%d_%H%M%S_%f}_\
+  ${oc.select:model.model_name,${hydra:runtime.choices.model}}_\
+  ${hydra:runtime.choices.metric}_seed${training.seed}_lr${optimizer.lr}_bs${data.batch_size}"
+project_name: torch-hydra-template
+tags: []

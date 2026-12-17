@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import platform
 from importlib.metadata import distributions
@@ -9,7 +10,6 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import torch
-import yaml
 from omegaconf import OmegaConf
 
 from configs import resolved_job
@@ -30,7 +30,7 @@ def _sources():
     ):
         for path in sorted(ROOT.glob(pattern)):
             name = path.relative_to(ROOT).as_posix()
-            if path.is_file() and path.resolve() == path and not name.startswith("configs/local/"):
+            if path.is_file() and path.resolve() == path:
                 files[name] = path.read_bytes()
     return files
 
@@ -39,7 +39,6 @@ def _replay(config, manifest):
     """Freeze this fold but route all standard outputs to a fresh Hydra run."""
     job = OmegaConf.create(config)
     job.paths.output_dir = "${hydra:runtime.output_dir}"
-    job.trainer.default_root_dir = "${paths.output_dir}"
     if OmegaConf.select(job, "callbacks.model_checkpoint") is not None:
         job.callbacks.model_checkpoint.dirpath = "${paths.output_dir}/checkpoints"
     job.replay_checks = {
@@ -49,18 +48,18 @@ def _replay(config, manifest):
         job.data.fold_csv = "${oc.env:PROJECT_ROOT}/fold.csv"
         job.data.columns = {}
         job.data.image_root = None
-    if "fold" in job:
-        job.fold = [job.fold]
+    if "training" in job:
+        job.training.fold = [job.training.fold]
     job.run_id = "replay_${now:%Y%m%d_%H%M%S_%f}"
     job.logger = {
-        "csv": {"_target_": "source.engine.loggers.CSVLogger", "save_dir": "${paths.output_dir}"}
+        "csv": {"_target_": "source.utils.logging.CSVLogger", "save_dir": "${paths.output_dir}"}
     }
     return OmegaConf.to_yaml(job)
 
 
-def save_snapshot(cfg, data, device, *, data_sha256=None):
+def save_snapshot(config, data, device, *, data_sha256=None):
     """Capture local source and configuration without consulting version control."""
-    config = redact(resolved_job(cfg))
+    resolved_config = redact(resolved_job(config))
     files = _sources()
     packages = sorted(
         {
@@ -70,7 +69,7 @@ def save_snapshot(cfg, data, device, *, data_sha256=None):
         }
     )
     files["requirements.lock"] = ("\n".join(packages) + "\n").encode()
-    files["resolved.yaml"] = yaml.safe_dump(config).encode()
+    files["resolved.yaml"] = OmegaConf.to_yaml(resolved_config, sort_keys=True).encode()
     manifest = {
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -92,31 +91,36 @@ def save_snapshot(cfg, data, device, *, data_sha256=None):
     if getattr(data, "rows", None):
         files["fold.csv"] = csv_bytes(data.rows)
         manifest["fold_sha256"] = hashlib.sha256(files["fold.csv"]).hexdigest()
-    if cfg.get("ckpt_path"):
-        with open(cfg.ckpt_path, "rb") as f:
+    if config.get("ckpt_path"):
+        with open(config.ckpt_path, "rb") as f:
             manifest["parent_checkpoint_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
-    for key, expected in config.get("replay_checks", {}).items():
+    for key, expected in resolved_config.get("replay_checks", {}).items():
         if expected != manifest.get(key):
             raise ValueError(
                 f"Replay mismatch for {key}: expected {expected}, got {manifest.get(key)}"
             )
-    files["configs/replay.yaml"] = _replay(config, manifest).encode()
+    files["configs/replay.yaml"] = _replay(resolved_config, manifest).encode()
     manifest["files"] = {
         name: hashlib.sha256(content).hexdigest() for name, content in files.items()
     }
     files["manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True).encode()
     digest = hashlib.sha256(files["manifest.json"]).hexdigest()
-    path = Path(cfg.paths.output_dir).resolve() / "repro" / f"{digest}.zip"
+    path = Path(config.paths.output_dir).resolve() / "repro" / f"{digest}.zip"
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_output(path) as tmp, ZipFile(tmp, "w", ZIP_DEFLATED) as archive:
         for name, content in files.items():
             archive.writestr(name, content)
+    logging.getLogger(__name__).info("📷 Saved snapshot to %s", path)
 
     return {
         "snapshot_id": digest,
         "snapshot_path": str(path),
-        "model_target": cfg.model.get("_target_"),
-        "metric_targets": {k: v["_target_"] for k, v in cfg.metric.get("metrics", {}).items()},
-        "monitor": cfg.metric.monitor,
+        "model_target": config.model.get("_target_"),
+        "metric_targets": {
+            name: node["_target_"]
+            for name, node in resolved_config["metric"].items()
+            if isinstance(node, dict) and "_target_" in node
+        },
+        "monitor": config.metric.monitor,
         "data_sha256": manifest["data_sha256"],
     }

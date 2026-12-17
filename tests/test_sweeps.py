@@ -17,10 +17,11 @@ def sweep(tmp_path: Path, tiny_mnist):
 
 
 @pytest.mark.slow
-def test_experiments(sweep) -> None:
+def test_model_sweep(sweep) -> None:
     command = [
         *sweep,
-        "experiment=glob(*)",
+        "model=mobilenetv3_small_050,resnet18",
+        "model.pretrained=false",
         "trainer.fast_dev_run=true",
         "logger=[]",
     ]

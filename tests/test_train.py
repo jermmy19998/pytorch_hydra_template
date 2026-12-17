@@ -34,7 +34,7 @@ def test_train_epoch_gpu_amp(cfg_train: DictConfig) -> None:
     """Train 1 epoch on GPU with mixed-precision."""
     HydraConfig().set_config(cfg_train)
     with open_dict(cfg_train):
-        cfg_train.trainer.max_epochs = 1
+        cfg_train.training.epochs = 1
         cfg_train.trainer.accelerator = "gpu"
         cfg_train.trainer.precision = 16
     train(cfg_train)
@@ -45,7 +45,7 @@ def test_train_epoch_double_val_loop(cfg_train: DictConfig) -> None:
     """Train 1 epoch with validation loop twice per epoch."""
     HydraConfig().set_config(cfg_train)
     with open_dict(cfg_train):
-        cfg_train.trainer.max_epochs = 1
+        cfg_train.training.epochs = 1
         cfg_train.trainer.val_check_interval = 0.5
     train(cfg_train)
 
@@ -54,7 +54,7 @@ def test_train_epoch_double_val_loop(cfg_train: DictConfig) -> None:
 def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
     """Run 1 epoch, finish, and resume for another epoch."""
     with open_dict(cfg_train):
-        cfg_train.trainer.max_epochs = 1
+        cfg_train.training.epochs = 1
         cfg_train.snapshot = False
 
     HydraConfig().set_config(cfg_train)
@@ -67,7 +67,7 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
     with open_dict(cfg_train):
         cfg_train.ckpt_path = str(tmp_path / "fold_0/checkpoints" / "last.ckpt")
         cfg_train.paths.output_dir = str(tmp_path / "resumed")
-        cfg_train.trainer.max_epochs = 2
+        cfg_train.training.epochs = 2
 
     metric_dict_2, second = train(cfg_train)
 
@@ -77,6 +77,62 @@ def test_train_resume(tmp_path: Path, cfg_train: DictConfig) -> None:
 
     assert second["global_step"] == 2 * first["global_step"]
     assert metric_dict_2["val/acc_best"] >= metric_dict_1["val/acc_best"]
+
+
+@pytest.mark.parametrize("extension", ["pt", "torchscript"])
+def test_checkpoint_extension(cfg_train, tmp_path, extension, monkeypatch):
+    import json
+
+    import hydra
+
+    from source.engine.checkpoint import load_weights
+    from source.inference import inference, resolve_checkpoints
+
+    HydraConfig().set_config(cfg_train)
+    cfg_train.snapshot = False
+    cfg_train.callbacks.model_checkpoint.extension = extension
+    cfg_train.callbacks.early_stopping.stopping_threshold = -1.0
+    cfg_train.training.epochs = 2
+    scores, result = train(cfg_train)
+    folder = tmp_path / "fold_0"
+    directory = folder / "checkpoints"
+    best = directory / f"best.{extension}"
+    last = directory / f"last.{extension}"
+    assert result["global_step"] == 1 and "oof/acc" in scores
+    assert result["best_model_path"] == str(best)
+    assert (directory / f"epoch_000.{extension}").is_file()
+    assert not list(directory.glob("*.ckpt"))
+    assert json.loads((directory / "best.json").read_text())["checkpoint"] == best.name
+    assert json.loads((folder / "run.json").read_text())["last_model_path"] == str(last)
+    if extension == "torchscript":
+        model = torch.jit.load(str(best))
+        images = torch.randn(2, 1, 28, 28)
+        torch.testing.assert_close(model(images), result["model"].eval()(images))
+    else:
+        assert "optimizer" in torch.load(last, weights_only=True)
+
+    with hydra.initialize(config_path="../configs"):
+        job = hydra.compose(config_name="inference")
+    job.cv_dir = str(tmp_path)
+    job.paths.data_dir = cfg_train.data.data_dir
+    job.output_file = str(tmp_path / "predictions.csv")
+    assert resolve_checkpoints(job)[0] == [best]
+    inference(job)
+    assert len(Path(job.output_file).read_text().splitlines()) == 33
+
+    cfg_train.ckpt_path = str(last)
+    cfg_train.paths.output_dir = str(tmp_path / "continued")
+    new_extension = "pt" if extension == "torchscript" else "torchscript"
+    cfg_train.callbacks.model_checkpoint.extension = new_extension
+    monkeypatch.setattr("source.train.validate", lambda *args: {"acc": 0.0, "loss": 1.0})
+    _, resumed = train(cfg_train)
+    assert resumed["global_step"] == 2
+    winner = Path(resumed["inference_path"])
+    assert winner.name == f"best.{new_extension}"
+    info = json.loads(winner.with_suffix(".json").read_text())
+    assert info["checkpoint"] == winner.name and info["epoch"] == 0
+    load_weights(resumed["model"], winner)
+    torch.testing.assert_close(resumed["model"].state_dict(), result["model"].state_dict())
 
 
 def test_checkpoint_only(cfg_train):
@@ -131,7 +187,10 @@ def test_accelerate_folds(tmp_path, tiny_mnist):
             "epochs=1",
             "batch_size=8",
             "trainer.accumulate_grad_batches=2",
-            "extras.print_config=false",
+            "trainer.limit_train_batches=3",
+            "trainer.precision=bf16",
+            "trainer.gradient_clip_val=1.0",
+            "transforms.train.transforms.0.p=0.5",
             "logger=csv",
             f"paths.data_dir={tiny_mnist}",
             f"hydra.run.dir={out}",
@@ -149,6 +208,8 @@ def test_accelerate_folds(tmp_path, tiny_mnist):
     for fold in [0, 1]:
         folder = out / f"fold_{fold}"
         state = torch.load(folder / "checkpoints/last.ckpt", map_location="cpu", weights_only=True)
+        assert state["global_step"] == 2
+        assert state["scaler"] == {}
         assert len(state["rank_rng"]) == 2
         assert state["signature"]["world_size"] == 2
         assert not any(key.startswith("module.") for key in state["state_dict"])
@@ -162,15 +223,14 @@ def test_resume_ignores_inactive_settings_and_protects_fold(cfg_train, tmp_path)
     train(cfg_train)
     cfg_train.ckpt_path = str(tmp_path / "fold_0/checkpoints/last.ckpt")
     cfg_train.paths.output_dir = str(tmp_path / "continued")
-    cfg_train.trainer.max_epochs = 2
-    cfg_train.ema_decay = 0.8
-    cfg_train.swa_start = 4
+    cfg_train.training.epochs = 2
+    cfg_train.training.ema_decay = 0.8
+    cfg_train.training.swa_start = 4
     cfg_train.top_k = 1
-    cfg_train.transforms.rgb._target_ = "missing.Unused"
     _, resumed = train(cfg_train)
     assert resumed["global_step"] == 2
     cfg_train.strict_resume = False
-    cfg_train.fold = 1
+    cfg_train.training.fold = 1
     cfg_train.paths.output_dir = str(tmp_path / "wrong")
     with pytest.raises(ValueError, match="fold or manifest"):
         train(cfg_train)
@@ -188,3 +248,60 @@ def test_plain_training_without_optional_modules(cfg_train, monkeypatch):
     scores, result = train(cfg_train)
     assert "val/acc" in scores and "oof/acc" not in scores
     assert result["inference_path"] is None
+
+
+def test_plateau_resume_keeps_patience(cfg_train, tmp_path, monkeypatch):
+    from source import engine
+
+    def constant_scores(*args, **kwargs):
+        return {"loss": 1.0, "acc": 0.5}
+
+    monkeypatch.setattr(engine, "valid_one_epoch", constant_scores)
+    HydraConfig().set_config(cfg_train)
+    cfg_train.snapshot = cfg_train.oof = False
+    cfg_train.scheduler.warmup_epochs = 1
+    cfg_train.scheduler.patience = 1
+    cfg_train.training.epochs = 3
+    _, first = train(cfg_train)
+    assert first["scheduler"].lr_scheduler.num_bad_epochs == 1
+    cfg_train.ckpt_path = str(tmp_path / "fold_0/checkpoints/last.ckpt")
+    cfg_train.paths.output_dir = str(tmp_path / "continued")
+    cfg_train.training.epochs = 4
+    _, resumed = train(cfg_train)
+    expected = cfg_train.training.lr * cfg_train.scheduler.factor
+    assert resumed["scheduler"].optimizer.param_groups[0]["lr"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("interval", ["epoch", "step"])
+def test_extend_cosine_resume(cfg_train, tmp_path, interval):
+    import hydra
+
+    HydraConfig().set_config(cfg_train)
+    with hydra.initialize(config_path="../configs"):
+        cfg_train.scheduler = hydra.compose(config_name="train").scheduler
+    cfg_train.scheduler.interval = interval
+    cfg_train.trainer.limit_train_batches = 2
+    cfg_train.snapshot = cfg_train.oof = False
+    train(cfg_train)
+    cfg_train.ckpt_path = str(tmp_path / "fold_0/checkpoints/last.ckpt")
+    cfg_train.paths.output_dir = str(tmp_path / "continued")
+    cfg_train.training.epochs = 3
+    _, state = train(cfg_train)
+    assert state["scheduler"].t_initial == (3 if interval == "epoch" else 6)
+    assert state["global_step"] == 6
+    assert state["scheduler"].optimizer.param_groups[0]["lr"] == pytest.approx(0.0)
+    cfg_train.paths.output_dir = str(tmp_path / "changed")
+    with open_dict(cfg_train.data.loader):
+        cfg_train.data.loader.drop_last = True
+    with pytest.raises(ValueError, match="Resume settings differ"):
+        train(cfg_train)
+
+
+def test_loss_only_training(cfg_train):
+    from omegaconf import OmegaConf
+
+    HydraConfig().set_config(cfg_train)
+    cfg_train.metric = OmegaConf.create({"monitor": "val/loss", "mode": "min"})
+    scores, _ = train(cfg_train)
+    assert {"train/loss", "val/loss", "oof/loss"} <= scores.keys()
+    assert not any(key.endswith("/acc") for key in scores)

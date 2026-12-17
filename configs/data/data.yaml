@@ -1,0 +1,20 @@
+images:
+  defaults:
+    - /schema/schema@_here_
+    - _self_
+
+  fold_csv: auto
+  image_root: null
+  input_type: 2d
+  in_chans: 1
+  image_size: 28
+
+  batch_size: "${training.batch_size}"
+  num_workers: "${training.num_workers}"
+  pin_memory: false
+  transforms: "${transforms}"
+
+  dataset:
+    _target_: source.dataset.dataset.FoldDataset
+  loader:
+    _target_: torch.utils.data.DataLoader

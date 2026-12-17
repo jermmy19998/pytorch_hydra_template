@@ -35,7 +35,7 @@ Do not read both Chinese and English README or TASK files just to understand the
 Additionally, inspect:
 
 - `configs/train.yaml`
-- `configs/base.yaml`
+- `configs/data/data.yaml`
 - The relevant code under `source/`
 - Existing implementations directly related to the current task
 
@@ -136,7 +136,7 @@ The following files may be modified when required by the new task.
 #### Configuration Files
 
 - `configs/train.yaml`
-- `configs/base.yaml`
+- `configs/data/data.yaml`
 
 Allowed:
 
@@ -179,7 +179,7 @@ Requirements:
 
 #### Model
 
-- `source/models/model.py`
+- `source/models/volume_classifier.py`
 - `source/models/components/`
 
 Allowed:
@@ -200,8 +200,9 @@ Requirements:
 
 #### Loss and Metrics
 
-Prefer existing components configured in `groups.loss` and `groups.metric` in `configs/train.yaml`.
+Prefer existing components in `configs/loss/` and `configs/metric/`. Select them in the `defaults` list of `configs/train.yaml`.
 
+- `source/engine/loss.py`
 - `source/engine/metrics.py`
 
 Allowed:
@@ -308,8 +309,7 @@ The following files are core infrastructure and must remain unchanged by default
 
 - `source/engine/callbacks.py`
 - `source/engine/checkpoint.py`
-- `source/engine/loggers.py`
-- `source/engine/optimizer.py`
+- `source/engine/averaging.py`
 - `source/engine/scheduler.py`
 - `source/engine/aggregation.py`
 
@@ -537,11 +537,12 @@ Modify only the files required for the new task while preserving as much of the 
 Allowed files:
 
 - `configs/train.yaml`
-- `configs/base.yaml`
+- `configs/data/data.yaml`
 - `source/dataset/dataset.py`
 - `source/dataset/transforms.py`
-- `source/models/model.py`
+- `source/models/volume_classifier.py`
 - `source/models/components/`
+- `source/engine/loss.py`
 - `source/engine/metrics.py`
 - `source/engine/engine.py` (only when necessary)
 - `source/gen_fold.py`

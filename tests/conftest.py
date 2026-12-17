@@ -3,12 +3,9 @@
 from pathlib import Path
 
 import pytest
-import rootutils
 from hydra import compose, initialize
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig, open_dict
-
-import configs  # noqa: F401
 
 
 @pytest.fixture(scope="package")
@@ -17,21 +14,23 @@ def cfg_train_global() -> DictConfig:
 
     :return: A DictConfig object containing a default Hydra configuration for training.
     """
-    with initialize(version_base="1.3", config_path="../configs"):
-        cfg = compose(config_name="train_job", return_hydra_config=True, overrides=[])
+    with initialize(config_path="../configs"):
+        cfg = compose(
+            config_name="train",
+            overrides=["scheduler=plateau", "logger=[]"],
+            return_hydra_config=True,
+        )
 
         # set defaults for all tests
         with open_dict(cfg):
-            cfg.paths.root_dir = str(rootutils.find_root(indicator=".project-root"))
-            cfg.trainer.max_epochs = 1
-            cfg.seed = 0
+            cfg.paths.root_dir = str(Path(__file__).resolve().parents[1])
+            cfg.training.epochs = 1
+            cfg.training.seed = 0
             cfg.trainer.limit_train_batches = 0.01
             cfg.trainer.limit_val_batches = 0.1
             cfg.trainer.accelerator = "cpu"
-            cfg.data.num_workers = 0
+            cfg.training.num_workers = 0
             cfg.data.pin_memory = False
-            cfg.extras.print_config = False
-            cfg.extras.enforce_tags = False
             cfg.logger = None
 
     return cfg
@@ -45,8 +44,8 @@ def cfg_train(cfg_train_global: DictConfig, tmp_path: Path, tiny_mnist) -> DictC
     with open_dict(cfg):
         cfg.paths.output_dir = str(tmp_path)
         cfg.data.data_dir = str(tiny_mnist)
-        cfg.data.batch_size = 8
-        cfg.fold = 0
+        cfg.training.batch_size = 8
+        cfg.training.fold = 0
         cfg.paths.log_dir = str(tmp_path)
 
     yield cfg

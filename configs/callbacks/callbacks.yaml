@@ -1,0 +1,22 @@
+early_stopping:
+  _target_: source.engine.callbacks.EarlyStopping
+  monitor: "${metric.monitor}"
+  mode: "${metric.mode}"
+  patience: 100
+  min_delta: 0.0
+  stopping_threshold: null
+  check_on_train_epoch_end: null
+
+model_checkpoint:
+  _target_: source.engine.callbacks.ModelCheckpoint
+  dirpath: "${paths.output_dir}/checkpoints"
+  filename: best
+  extension: ckpt  # ckpt | pt | torchscript
+  monitor: "${metric.monitor}"
+  mode: "${metric.mode}"
+  save_top_k: 1
+  save_last: true
+  save_weights_only: false
+  every_n_epochs: 1
+  keep_last_n: null
+  auto_insert_metric_name: false

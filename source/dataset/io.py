@@ -26,19 +26,30 @@ def sort_key(value):
     return (isinstance(value, str), value)
 
 
-def read_rows(path, columns=None, *, require_fold=True, root=None, originals=None):
-    path = Path(path).expanduser()
-    base = Path(root).expanduser() if root else path.parent
+def same_file(left, right):
+    left, right = Path(left).expanduser(), Path(right).expanduser()
+    return left.resolve() == right.resolve() or (
+        left.exists() and right.exists() and left.samefile(right)
+    )
+
+
+def _column_names(fields, columns):
     aliases = {v: k for k, v in (columns or {}).items() if v}
     if len(aliases) != sum(bool(v) for v in (columns or {}).values()):
         raise ValueError("Duplicate CSV column mapping")
+    names = [aliases.get(k, k) for k in fields]
+    if len(set(names)) != len(fields):
+        raise ValueError(f"Invalid or duplicate CSV columns: {fields}")
+    return names
+
+
+def read_rows(path, columns=None, *, require_fold=True, root=None, originals=None):
+    path = Path(path).expanduser()
+    base = Path(root).expanduser() if root else path.parent
     rows = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
-        fields = reader.fieldnames or []
-        names = [aliases.get(k, k) for k in fields]
-        if len(set(names)) != len(fields):
-            raise ValueError(f"Invalid or duplicate CSV columns: {fields}")
+        names = _column_names(reader.fieldnames or [], columns)
         for raw in reader:
             if None in raw or None in raw.values():
                 raise ValueError(f"Invalid CSV row {reader.line_num}")
@@ -88,13 +99,16 @@ def training_rows(data):
     return rows
 
 
-def resolve_folds(cfg, rows=None):
+def resolve_folds(config, rows=None):
     if rows is None:
-        rows = training_rows(cfg.data)
+        rows = training_rows(config.data)
     available = {r["fold"] for r in rows.values()}
-    if cfg.fold == "all":
+    fold = config.training.fold
+    if fold == "all":
+        if available == {"train", "valid"}:
+            return ["valid"]
         return sorted(available, key=sort_key)
-    selected = cfg.fold if isinstance(cfg.fold, (list, ListConfig)) else [cfg.fold]
+    selected = fold if isinstance(fold, (list, ListConfig)) else [fold]
     folds = [fold_id(f) for f in selected]
     if not folds or len(folds) != len(set(folds)) or not available.issuperset(folds):
         raise ValueError(f"Invalid or duplicate folds: {folds}")
@@ -142,36 +156,45 @@ def fingerprint(rows, manifest_hash):
     return checksum.hexdigest()
 
 
+def check_prediction(index, record, prediction):
+    if not record or record["fold"] != fold_id(prediction["fold"]):
+        raise ValueError(f"Unknown sample or mismatched fold: {index}")
+    target = record.get("target")
+    # Custom datasets can encode non-numeric CSV labels before prediction.
+    if str(target).isdecimal() and int(prediction["target"]) != int(target):
+        raise ValueError(f"Mismatched target: {index}")
+
+
 def read_evaluation(root, *, required=False):
     path = root / "evaluation.json"
     if not required and not path.exists():
         return {}, {}
     settings = json.loads(path.read_text(encoding="utf-8"))
-    if settings.get("task") != "classification":
-        raise ValueError("Expected a classification run")
     rows = read_rows(root / "fold.csv")
     if digest(rows) != settings["fold_sha256"]:
         raise ValueError("fold.csv changed after training")
     return settings, rows
 
 
-def freeze_manifest(cfg, rows, folds, root):
+def freeze_manifest(config, rows, folds, root):
     """Record the same canonical assignments and evaluation policy for all fold jobs."""
     folders = [root, *(root / f"fold_{fold}" for fold in folds)]
-    original = resolve_csv(cfg.data).resolve()
-    if any(original == (folder / "fold.csv").resolve() for folder in folders):
+    original = resolve_csv(config.data).resolve()
+    if any(same_file(original, folder / "fold.csv") for folder in folders):
         raise ValueError("Choose a run directory separate from the input CSV")
     table = csv_bytes(rows)
-    size = cfg.data.image_size
+    size = config.data.get("image_size")
 
     settings = {
-        "task": "classification",
-        "num_classes": cfg.model.get("num_classes", cfg.num_classes),
-        "transforms": OmegaConf.to_container(cfg.data.transforms, resolve=True),
-        "aggregation": cfg.aggregation,
-        "top_k": cfg.top_k,
+        "task": config.data.get("task", "classification"),
+        "num_classes": config.model.get(
+            "num_classes", config.model.get("output_size", config.training.get("num_classes"))
+        ),
+        "transforms": OmegaConf.to_container(config.data.transforms, resolve=True),
+        "aggregation": config.aggregation,
+        "top_k": config.top_k,
         "fold_sha256": hashlib.sha256(table).hexdigest(),
-        "input_type": cfg.data.input_type,
+        "input_type": config.data.input_type,
         "image_size": list(size) if hasattr(size, "__iter__") else size,
     }
     metadata = json.dumps(settings, indent=2) + "\n"
@@ -217,4 +240,4 @@ def write_volumes(path, volumes):
         fields = ("fold", "target", "prediction", "num_slices")
         writer.writerow(["volume_id", *fields, *(f"prob_{i}" for i in range(n))])
         for key, row in volumes.items():
-            writer.writerow([key, *(row[field] for field in fields), *row["probs"]])
+            writer.writerow([key, *(row[field] for field in fields), *row["probs"].tolist()])

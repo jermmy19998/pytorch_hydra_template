@@ -1,11 +1,13 @@
 """Native CSV datasets, sampling and fold integrity."""
 
+import numpy as np
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
 from source.dataset.dataloader import build_loader, build_loaders, set_loader_epoch
 from source.dataset.dataset import build_datasets
+from source.dataset.transforms import train_transform, valid_transform
 
 
 @pytest.mark.parametrize("batch_size", [4, 8])
@@ -71,7 +73,7 @@ def test_named_holdout_matches_manifest(cfg_train, tiny_mnist):
 
     path = tiny_mnist / "fold.csv"
     path.write_text("sample_id,fold\n7,valid\n12,train\n2,valid\n9,train\n")
-    cfg_train.fold = "valid"
+    cfg_train.training.fold = "valid"
     assert resolve_folds(cfg_train) == ["valid"]
     split = build_datasets(cfg_train.data, "valid")
     assert split.train.indices == [12, 9]
@@ -93,15 +95,16 @@ def test_csv_identity_and_fingerprint(cfg_train, tiny_mnist):
 
 @pytest.mark.parametrize("flip,axis", [(0, -1), (1, -2)])
 def test_split_transforms(cfg_train, flip, axis):
-
     data = cfg_train.data
     data.transforms.train.transforms[flip].p = 1.0
     split = build_datasets(data, 0)
     pool = split.train.dataset
     x, y = pool[split.train.indices[0]]
+    x = torch.from_numpy(np.array(x))[None].float() / 255
     images, labels = next(iter(DataLoader(split.train, batch_size=1)))
     assert torch.equal(images[0], x.flip(axis)) and labels[0].item() == y
     x, y = pool[split.valid.indices[0]]
+    x = torch.from_numpy(np.array(x))[None].float() / 255
     _, valid = build_loaders(data, split)
     for loader in (valid, build_loader(split.valid, data)):
         images, labels = next(iter(loader))
@@ -109,18 +112,15 @@ def test_split_transforms(cfg_train, flip, axis):
 
 
 def test_custom_valid_transform_reaches_oof(cfg_train):
-
     data = cfg_train.data
-    from omegaconf import OmegaConf
-
-    data.transforms.valid = OmegaConf.create(
-        {"_target_": "torchvision.transforms.v2.RandomHorizontalFlip", "p": 1.0}
+    original = build_datasets(data, 0)
+    data.transforms.valid.transforms.insert(
+        0, {"_target_": "albumentations.HorizontalFlip", "p": 1.0}
     )
     split = build_datasets(data, 0)
-    x, _ = split.valid.dataset[split.valid.indices[0]]
     images, _ = next(iter(build_loader(split.valid, data)))
-    assert torch.equal(images[0], x.flip(-1))
-    assert torch.equal(split.train[0][0], split.train.dataset[split.train.indices[0]][0])
+    assert torch.equal(images[0], original.valid[0][0].flip(-1))
+    assert torch.equal(split.train[0][0], original.train[0][0])
 
 
 def test_relative_csv_paths_without_sample_ids(cfg_train, tmp_path):
@@ -131,10 +131,107 @@ def test_relative_csv_paths_without_sample_ids(cfg_train, tmp_path):
     path = tmp_path / "fold.csv"
     path.write_text("filepath,fold,target\na.png,train,0\nb.png,valid,1\n")
     cfg_train.data.fold_csv = str(path)
+    cfg_train.data.indexed_dataset = None
     split = build_datasets(cfg_train.data, "valid")
     x, y = split.train[0]
     z, label = split.valid[0]
     assert y == 0 and label == 1
     assert x.shape == z.shape == (1, 28, 28)
-    assert x.max() < z.min()
+    assert torch.allclose(x, torch.zeros_like(x))
+    assert torch.allclose(z, torch.ones_like(z))
     assert split.valid.records[0]["filepath"] == str(tmp_path / "b.png")
+
+
+def test_numpy_input_accepts_only_2d_images(cfg_train, tmp_path):
+    path = tmp_path / "image.npy"
+    np.save(path, np.full((6, 8), 255, dtype=np.uint8))
+    rows = {i: {"sample_id": i, "filepath": str(path), "fold": i, "target": i} for i in (0, 1)}
+    valid = build_datasets(cfg_train.data, 0, rows).valid
+    image, _ = valid[0]
+    torch.testing.assert_close(image, torch.ones(1, 28, 28))
+    np.save(path, np.zeros((3, 6, 8), dtype=np.float32))
+    with pytest.raises(ValueError, match="2D array"):
+        valid[0]
+
+
+def test_image_only_transform_preserves_label(cfg_train):
+    cfg_train.transforms.valid.transforms.insert(
+        0, {"_target_": "albumentations.InvertImg", "p": 1.0}
+    )
+    valid = build_datasets(cfg_train.data, 0).valid
+    image, target = valid[0]
+    assert image.shape == (1, 28, 28)
+    assert target == valid.indices[0] % 10
+
+
+def test_evaluation_keeps_partial_batch(cfg_train):
+    from omegaconf import open_dict
+
+    data = cfg_train.data
+    data.batch_size = 4
+    with open_dict(data.loader):
+        data.loader.drop_last = True
+    assert [len(batch) for batch in build_loader(range(7), data, train=True)] == [4]
+    assert [len(batch) for batch in build_loader(range(7), data)] == [4, 3]
+
+
+def test_explicit_drop_last_and_dense_class_count(cfg_train, tmp_path):
+    import json
+
+    from omegaconf import open_dict
+
+    from source.dataset.io import freeze_manifest, resolve_folds
+
+    with open_dict(cfg_train.data.loader):
+        cfg_train.data.loader.drop_last = False
+    cfg_train.training.batch_size = 4
+    assert [len(batch) for batch in build_loader(range(5), cfg_train.data, train=True)] == [4, 1]
+    rows = {
+        0: {"sample_id": 0, "target": 0, "fold": "train"},
+        1: {"sample_id": 1, "target": 1, "fold": "valid"},
+    }
+    cfg_train.training.fold = "all"
+    assert resolve_folds(cfg_train, rows) == ["valid"]
+    cfg_train.model = {"output_size": 2}
+    freeze_manifest(cfg_train, rows, ["valid"], tmp_path)
+    assert json.loads((tmp_path / "evaluation.json").read_text())["num_classes"] == 2
+
+
+def test_grayscale_scaling(cfg_train):
+    cfg_train.data.image_size = [1, 3]
+    transform = valid_transform(cfg_train.transforms)
+    pixels = np.array([[0, 127, 255]], dtype=np.uint8)
+    expected = torch.tensor([[[0.0, 127 / 255, 1.0]]])
+    torch.testing.assert_close(transform(image=pixels)["image"], expected)
+    values = np.array([[-1.5, 0, 255]], dtype=np.float32)
+    torch.testing.assert_close(transform(image=values)["image"], torch.from_numpy(values)[None])
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+def test_albumentations_shared_geometry(cfg_train, channels):
+    cfg_train.data.image_size = [5, 7]
+    cfg_train.transforms.train.transforms[0].p = 1.0
+    transform = train_transform(cfg_train.transforms)
+    image = np.arange(5 * 7 * channels, dtype=np.float32).reshape(5, 7, channels)
+    expected = torch.from_numpy(image).permute(2, 0, 1).flip(-1)
+    torch.testing.assert_close(transform(image=image)["image"], expected)
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_augmentation_reproducibility(cfg_train, workers):
+    from accelerate.utils import set_seed
+
+    data = cfg_train.data
+    data.num_workers = workers
+    for op in data.transforms.train.transforms[:2]:
+        op.p = 0.5
+
+    def batches(seed):
+        set_seed(seed)
+        dataset = build_datasets(data, 0).train
+        loader = build_loader(dataset, data, seed=seed)
+        return torch.cat([x for x, _ in loader])
+
+    first = batches(42)
+    assert torch.equal(first, batches(42))
+    assert not torch.equal(first, batches(43))

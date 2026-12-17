@@ -1,0 +1,10 @@
+_shared_:
+  lr: "${training.lr}"
+
+adam:
+  _target_: torch.optim.Adam
+  weight_decay: "${cv.default:${training.weight_decay},0.0}"
+
+adamw:
+  _target_: torch.optim.AdamW
+  weight_decay: "${cv.default:${training.weight_decay},0.01}"
