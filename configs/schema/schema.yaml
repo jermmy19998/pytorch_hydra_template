@@ -6,10 +6,6 @@ columns:
   fold: null
   target: null
   group_id: null
-  volume_id: null
-  slice_id: null
-  volume_target: null
-  weight: null
 
 indexed_dataset:
   _target_: torchvision.datasets.MNIST

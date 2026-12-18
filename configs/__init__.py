@@ -69,11 +69,11 @@ def resolved_fields(config, keys):
     return result
 
 
-def _input_shape(channels, size, kind="2d"):
+def _input_shape(channels, size):
     if size is None:
         return None
     if isinstance(size, int):
-        size = [size] * (3 if kind == "3d" else 2)
+        size = [size, size]
     return [channels, *size]
 
 
@@ -138,7 +138,7 @@ def _register_configs():
     jobs["export"].update(
         defaults=[model, {"hydra": "cli"}, "_self_"],
         num_classes=training["num_classes"],
-        data={key: data[key] for key in ("in_chans", "image_size", "input_type")},
+        data={key: data[key] for key in ("in_chans", "image_size")},
     )
     for name, job in jobs.items():
         store.store(name=name, node=job)

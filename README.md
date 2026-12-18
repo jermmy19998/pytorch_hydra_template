@@ -66,16 +66,18 @@ test -f data/demo/fold.csv || python source/gen_fold.py output=data/demo/fold.cs
 mkdir -p logs
 run=$(mktemp -d logs/mnist.XXXXXXXX)
 python source/train.py data.fold_csv=data/demo/fold.csv fold=1 trainer.accelerator=cpu epochs=1 logger=csv hydra.run.dir="$run"
-cat "$run/fold_1/checkpoints/best.json"
+cat "$run/fold_1/run.json"
 ```
 
-The selected weights default to `$run/fold_1/checkpoints/best.ckpt`. `best.json` records the filename, score and epoch. After all selected folds finish training, the main process loads each selected fold’s best checkpoint and predicts its entire validation split. A single-fold run reads only that fold. GrayAI `OOF(summary=True)` prints per-fold and total sample counts on `compute()`. Its `save()` writes `oof.csv` in each fold directory and the run directory.
+The selected weights default to `$run/fold_1/checkpoints/best.ckpt`. `run.json` records the best checkpoint path, score and epoch. After all selected folds finish training, the main process loads each selected fold’s best checkpoint and predicts its entire validation split. A single-fold run reads only that fold. GrayAI `OOF(summary=True)` prints per-fold and total sample counts on `compute()`. Its `save()` writes `oof.csv` in each fold directory and the run directory.
 
-Rows follow the selected fold order and then the manifest order. The columns are `id,fold,target,pred_0,pred_1,…`, with class probabilities in `pred_*`. For volume-only labels, the sample CSV omits `target` and the volume results are in `oof_volume.csv`. Numeric folds keep their IDs. Named folds receive consecutive numbers after the largest numeric fold ID. The manifest keeps the names and `analyze.py` restores them. Disabling best checkpoints skips OOF. It never falls back to `last`.
+Rows follow the selected fold order and then the manifest order. The columns are `id,fold,target,pred_0,pred_1,…`, with class probabilities in `pred_*`. Numeric folds keep their IDs. Named folds receive consecutive numbers after the largest numeric fold ID. The manifest keeps the names and `analyze.py` restores them. Disabling best checkpoints skips OOF. It never falls back to `last`.
 
-Set `model_checkpoint.extension` in [callbacks.yaml](configs/callbacks/callbacks.yaml) or pass `callbacks.model_checkpoint.extension=pt`. GrayAI `SaveCheckpoint` writes a plain `state_dict` for `.pt`, a model (`model`) and training components for `.ckpt`, or an inference module for `.torchscript` that loads with `torch.jit.load`. Inference and OOF only need the weight file.
+Set `model_checkpoint.format` in [callbacks.yaml](configs/callbacks/callbacks.yaml) or pass `callbacks.model_checkpoint.format=pt`. GrayAI `SaveCheckpoint` writes a plain `state_dict` for `.pt`, a model (`model`) and training components for `.ckpt`, or an inference module for `.torchscript` that loads with `torch.jit.load`. Inference and OOF only need the weight file.
 
-For full resume, keep the matching `.resume` file alongside the weights, for example `last.ckpt` and `last.ckpt.resume`. Point `ckpt_path` at the weights as before. The companion file holds early stopping and RNG state, the data fingerprint and training state missing from the weight format. Weights saved with `save_weights_only: true` or at mid-epoch validation have no resume file.
+The default `best_last` strategy keeps the best weights and the latest validated epoch. Set `callbacks.model_checkpoint.save_strategy=all` to also keep files such as `epoch-0.ckpt`. Mid-epoch checks only log metrics. Validation at epoch end controls early stopping and checkpoint selection. Both callbacks use `metric.monitor`. With `patience=0`, the first check without improvement stops training.
+
+Set `ckpt_path` to a single `.ckpt` file. GrayAI restores the training components and epoch. Use the same split and settings as before. The template skips data and configuration checks. Early stopping restarts, random states are not restored and the step count is estimated from completed epochs and current updates per epoch. If the previous best remains unbeaten, OOF and the inference index reference the original file. If it is unavailable, selection restarts from resumed epochs. Use `.pt` and `.torchscript` for inference only.
 
 ## Customize classification
 
@@ -102,7 +104,7 @@ The default example classifies 2D images. In [engine.py](source/engine/engine.py
 
 `train_one_epoch()` and `valid_one_epoch()` both return `(scores, loss, logits, targets)`. The default `scores` dictionary contains `acc` and is empty when metrics are disabled. The separate `loss` is the sample-weighted epoch mean. The training loop logs both, for example as `val/loss` and `val/acc`. For a custom score named `head/quality`, set `metric.monitor=val/head/quality` and choose `metric.mode` for early stopping and checkpoint selection.
 
-`logits` and `targets` are detached CPU tensors concatenated in local batch order. Distributed training synchronizes scores and loss while each process keeps its own outputs. [OOF](source/engine/engine.py) and volume aggregation convert raw logits to probabilities with `predictions_from_logits()`. The standalone inference [CSV writer](source/dataset/io.py) keeps the `prediction` and `prob_*` columns.
+`logits` and `targets` are detached CPU tensors concatenated in local batch order. Distributed training synchronizes scores and loss while each process keeps its own outputs. [OOF](source/engine/engine.py) converts raw logits to probabilities with `predictions_from_logits()`. The standalone inference [CSV writer](source/dataset/io.py) keeps the `prediction` and `prob_*` columns.
 
 ## Data and training
 
@@ -126,13 +128,13 @@ python source/train.py --info defaults-tree
 python source/train.py epochs=7 --cfg job --resolve -p scheduler
 ```
 
-The [data preset](configs/data/data.yaml) uses `/schema/schema@_here_` to load column mappings under `data`. Accuracy (`acc`) is the default metric. When aggregation is enabled and only volume labels are available, validation and OOF compute metrics on complete volumes, extending the validation batch limit when needed. Fold generation shares the [Hydra logging configuration](configs/hydra/hydra.yaml) with training and inference. The console and `logs/gen_fold_<timestamp>/gen_fold.log` show the split strategy and per-fold counts. Set `hydra.run.dir` for logs and `output` for the CSV independently. Export uses the `cli` preset in [hydra/hydra.yaml](configs/hydra/hydra.yaml).
+The [data preset](configs/data/data.yaml) uses `/schema/schema@_here_` to load column mappings under `data`. Accuracy (`acc`) is the default metric. Fold generation shares the [Hydra logging configuration](configs/hydra/hydra.yaml) with training and inference. The console and `logs/gen_fold_<timestamp>/gen_fold.log` show the split strategy and per-fold counts. Set `hydra.run.dir` for logs and `output` for the CSV independently. Export uses the `cli` preset in [hydra/hydra.yaml](configs/hydra/hydra.yaml).
 
 Hydra calls `timm.create_model` directly. Change the backbone with `model.model_name=resnet18`. The default uses one channel and no pretrained weights. Use `model=dense` for older dense checkpoints. Match the training architecture for inference and export, or pass `config=/path/to/resolved.yaml` for export.
 
 **Already have a split?** Pass `data.fold_csv=PATH` directly. Training never reassigns folds. New splits start at 1; existing IDs such as `0`, `03` and `valid` are preserved. For a fixed `train`/`valid` split, run only `fold=valid`.
 
-Paths are relative to the CSV. For file inputs, `sample_id` defaults to `filepath`. Supply a unique ID when several slices share one file.
+Paths are relative to the CSV. For file inputs, `sample_id` defaults to `filepath`. Supply a unique ID when multiple samples share one file.
 
 ```bash
 python source/train.py data.fold_csv=data/demo/fold.csv fold=all lr=0.001 epochs=10 batch_size=128
@@ -180,20 +182,9 @@ python source/train.py data.fold_csv=$folds fold=1 logger=csv,swanlab scheduler=
 
 </details>
 
-<details>
-<summary>Group predictions for 2D images</summary>
-
-Each image is processed independently. Keep each `volume_id` in one fold and supply `slice_id` and `volume_target`. Set `aggregation=mean` to average predictions per group.
-
-```bash
-python source/train.py data.fold_csv=data/slices.csv num_classes=2 aggregation=mean
-```
-
-</details>
-
 ## Inference and error analysis
 
-Inference defaults to the MNIST test set. For external images, pass `input_csv` and match the training model and `num_classes`. FiftyOne ranks mistakes by descending confidence. Use `mode=all` for all samples, `launch=false` for metrics and the first ten IDs without the App, or `level=volume` to review a middle slice per volume.
+Inference defaults to the MNIST test set. For external images, pass `input_csv` and match the training model and `num_classes`. FiftyOne ranks mistakes by descending confidence. Use `mode=all` for all samples, `launch=false` for metrics and the first ten IDs without the App.
 
 ```bash
 python source/inference.py cv_dir="$run" output_file="$run/predictions.csv"
@@ -251,7 +242,7 @@ python source/export_onnx.py --help
 <summary>Presets</summary>
 
 ```text
-  model                 mobilenetv3_small_050 (timm) | resnet18 | dense (legacy 2D) | volume (3D)
+  model                 mobilenetv3_small_050 (timm) | resnet18 | dense (legacy 2D)
   optimizer             adamw (default) | adam
   scheduler             cosine (default) | plateau; use '~scheduler' to disable
   loss                  cross_entropy (default)
@@ -297,7 +288,6 @@ python source/export_onnx.py --help
   transforms.valid.transforms              validation, OOF and inference
   data.transforms       inherits transforms
   snapshot              bool (true); save source and resolved settings per fold
-  strict_resume         bool (true), check active settings and world size in addition to the fold manifest
   hash_files            bool (false), include file contents in the digest once per run (requires filepath)
   output_policy         error (default) | overwrite; use a fresh directory for resume
   ckpt_path             null (default) | checkpoint path; resume one split only
@@ -308,8 +298,6 @@ python source/export_onnx.py --help
   tags                  string list ([]); e.g. 'tags=[baseline,aug]'
   task_name             string (train); controls the log filename
   run_id                string (generated from time, model, metric, seed, LR and batch size)
-  aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
-  top_k                 positive integer (5); topk_mean uses up to this many slices
   oof                   true (default) | false
                         Exports held-out predictions. Does not toggle epoch validation.
                         Fast dev runs skip OOF. No separate test switch.
@@ -328,8 +316,7 @@ python source/export_onnx.py --help
   data.image_size            28 (default) | positive integer | [H,W]
   CSV column overrides       null (canonical name) or original header for each key:
                              data.columns.sample_id, data.columns.filepath, data.columns.fold,
-                             data.columns.target, data.columns.group_id, data.columns.volume_id,
-                             data.columns.slice_id, data.columns.volume_target, data.columns.weight
+                             data.columns.target, data.columns.group_id
   data.batch_size            positive global integer (128), divisible by world size
   data.num_workers           integer >= 0 (0)
   data.pin_memory            bool (false)
@@ -400,28 +387,13 @@ python source/export_onnx.py --help
 <summary>Callbacks</summary>
 
 ```text
-  callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
-  callbacks.model_checkpoint.filename          name template without extension (best) | null
-  callbacks.model_checkpoint.extension         ckpt (default) | pt | torchscript for best, last and archives
-  callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
-  callbacks.model_checkpoint.mode              min | max (metric.mode)
-  callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
-  callbacks.model_checkpoint.save_last         bool (true) | null (off)
-  callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
-  callbacks.model_checkpoint.every_n_epochs    N >= 1 (1, every epoch) | null (off)
-  callbacks.model_checkpoint.keep_last_n       null (unlimited) | N >= 1; keep N archives
-  callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
-  +callbacks.model_checkpoint.verbose           bool (false)
-  callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
-  callbacks.early_stopping.mode                min | max (metric.mode)
-  callbacks.early_stopping.patience            integer >= 0 (100 validation checks)
-  callbacks.early_stopping.min_delta           number (0.0)
-  +callbacks.early_stopping.strict              bool (true)
-  +callbacks.early_stopping.check_finite        bool (true)
-  callbacks.early_stopping.stopping_threshold  null (off) | number
-  +callbacks.early_stopping.divergence_threshold  null (off) | number
-  callbacks.early_stopping.check_on_train_epoch_end  null (auto) | true | false
-  +callbacks.early_stopping.verbose             bool (false)
+  callbacks.model_checkpoint.directory        output_dir/checkpoints
+  callbacks.model_checkpoint.format           ckpt (default) | pt | torchscript
+  callbacks.model_checkpoint.save_strategy    best_last (default) | all
+  callbacks.model_checkpoint.mode             min | max (metric.mode)
+  callbacks.early_stopping.mode               min | max (metric.mode)
+  callbacks.early_stopping.patience           tolerated non-improving checks (100)
+  callbacks.early_stopping.min_delta          minimum improvement (0.0)
 ```
 
 </details>
@@ -510,7 +482,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.13.0},
+  version = {0.14.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

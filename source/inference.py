@@ -31,7 +31,6 @@ from source.dataset.io import (
     read_rows,
     same_file,
     write_predictions,
-    write_volumes,
 )
 from source.dataset.transforms import valid_transform
 from source.engine.checkpoint import load_weights
@@ -172,7 +171,7 @@ def prediction_data(config, settings):
     return build_loader(dataset, data), list(rows), rows
 
 
-def _check_outputs(config, paths, destinations):
+def _check_output(config, paths, output):
     input_csv = config.get("input_csv")
     inputs = [*paths]
     if input_csv:
@@ -183,7 +182,6 @@ def _check_outputs(config, paths, destinations):
             for name in (
                 "fold.csv",
                 "oof.csv",
-                "oof_volume.csv",
                 "evaluation.json",
                 "checkpoints.json",
                 "cv_summary.json",
@@ -191,29 +189,19 @@ def _check_outputs(config, paths, destinations):
                 "run.json",
             )
         )
-    for dest in destinations:
-        if dest.is_symlink() or any(same_file(dest, src) for src in inputs):
-            raise FileExistsError(f"Refusing to overwrite an input: {dest}")
+    if output.is_symlink() or any(same_file(output, src) for src in inputs):
+        raise FileExistsError(f"Refusing to overwrite an input: {output}")
 
 
 def inference(config: DictConfig):
     paths, settings = resolve_checkpoints(config)
-    input_csv = config.get("input_csv")
-    method = config.get("aggregation", "auto")
-    if method == "auto":
-        method = settings.get("aggregation", "none")
-    if method != "none" and not input_csv:
-        raise ValueError("Volume aggregation requires input_csv or aggregation=none")
     output = Path(config.output_file).expanduser()
-    destinations = [output]
-    if method != "none":
-        destinations.append(output.with_name(output.stem + "_volume.csv"))
-    _check_outputs(config, paths, destinations)
+    _check_output(config, paths, output)
     loader, ids, rows = prediction_data(config, settings)
     if rows:
         images = (Path(row["filepath"]) for row in rows.values() if row.get("filepath"))
         for image in images:
-            if any(same_file(dest, image) for dest in destinations):
+            if same_file(output, image):
                 raise FileExistsError(f"Refusing to overwrite an input image: {image}")
     device = build_device(config.trainer)
     # A model copied out of a training job can still reference its parent settings.
@@ -224,13 +212,6 @@ def inference(config: DictConfig):
     model = build_model(config.model, restore=True).to(device)
     dtype = amp_dtype_for(device, config.trainer.get("precision", 32))
     probabilities = ensemble(model, loader, paths, device, dtype)
-    if method != "none":
-        k = config.get("top_k") if config.get("top_k") is not None else settings.get("top_k", 5)
-        from source.engine.aggregation import aggregate
-
-        volumes = aggregate(rows.values(), probabilities, method, k, labeled=False)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        write_volumes(output.with_name(output.stem + "_volume.csv"), volumes)
     write_predictions(output, ids, probabilities)
     log.info(
         "Wrote %d predictions from %d checkpoint(s) to %s",

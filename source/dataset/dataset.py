@@ -59,7 +59,6 @@ class FoldDataset(Dataset):
             if not self.predict:
                 y = self.labels[index]
 
-        # Use the worker's Python RNG, restored by checkpoints for single-process loaders.
         seed = random.getrandbits(64)
         self.transform.set_random_state(np.random.default_rng(seed), random.Random(seed))
         x = self.transform(image=image)["image"]
@@ -67,8 +66,6 @@ class FoldDataset(Dataset):
 
     def target(self, row):
         label = row.get("target")
-        if label in (None, ""):
-            label = row.get("volume_target")
         if label in (None, ""):
             raise ValueError("Missing target for sample " + str(row["sample_id"]))
         return int(label)
@@ -112,8 +109,6 @@ def build_datasets(data, fold, rows=None, *, manifest_hash=None):
     return SimpleNamespace(
         train=dataset(train, transform=train_transform(data.transforms)),
         valid=dataset(valid, transform=valid_transform(data.transforms)),
-        train_records=list(train.values()),
-        valid_records=list(valid.values()),
         rows=rows,
         metadata={
             "fold": fold,

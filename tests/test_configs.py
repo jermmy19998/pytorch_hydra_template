@@ -234,7 +234,8 @@ def test_accuracy_and_loss_config():
 
     with hydra.initialize(config_path="../configs"):
         job = hydra.compose(config_name="train", overrides=["loss.label_smoothing=0.1"])
-    assert job.callbacks.model_checkpoint.monitor == "val/acc"
+    assert job.metric.monitor == "val/acc"
+    assert job.callbacks.model_checkpoint.mode == "max"
     assert job.callbacks.early_stopping.mode == "max"
     criterion = build_loss(job.loss, "cpu")
     assert isinstance(criterion, CrossEntropyLoss)
@@ -388,7 +389,7 @@ def test_training_reference_covers_presets_in_both_readmes():
     ]
     assert references[0] == references[1]
     help_text = "\n".join(references[0])
-    presets = next(section for section in references[0] if "volume (3D)" in section)
+    presets = next(section for section in references[0] if "mobilenetv3_small_050 (timm)" in section)
 
     def check_fields(node, prefix):
         for key, value in node.items():

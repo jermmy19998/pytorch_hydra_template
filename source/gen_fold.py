@@ -19,21 +19,18 @@ log = logging.getLogger(__name__)
 
 
 def _split_fields(rows, strategy):
-    key = "group_id" if any(r.get("group_id") not in (None, "") for r in rows) else "volume_id"
     groups, labels = [], []
     for row in rows:
-        group = row.get(key)
+        group = row.get("group_id")
         label = row.get("target")
-        if label in (None, ""):
-            label = row.get("volume_target")
         groups.append("" if group is None else str(group))
         labels.append("" if label is None else str(label))
     if strategy == "auto":
         strategy = ("stratified_" if all(labels) else "") + ("group" if any(groups) else "kfold")
     if "group" in strategy and not all(groups):
-        raise ValueError("Group splitting requires group_id or volume_id for each row")
+        raise ValueError("Group splitting requires group_id for each row")
     if "stratified" in strategy and not all(labels):
-        raise ValueError("Stratification requires target or volume_target")
+        raise ValueError("Stratification requires target")
     return labels, groups, strategy
 
 

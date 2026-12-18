@@ -73,12 +73,11 @@ def read_rows(path, columns=None, *, require_fold=True, root=None, originals=Non
 
 
 def check_groups(rows):
-    for key in ("group_id", "volume_id"):
-        seen = {}
-        for row in rows.values():
-            group = row.get(key)
-            if group not in (None, "") and seen.setdefault(group, row["fold"]) != row["fold"]:
-                raise ValueError(f"Data leakage: {key} {group} crosses folds")
+    seen = {}
+    for row in rows.values():
+        group = row.get("group_id")
+        if group not in (None, "") and seen.setdefault(group, row["fold"]) != row["fold"]:
+            raise ValueError(f"Data leakage: group_id {group} crosses folds")
 
 
 def resolve_csv(data):
@@ -201,8 +200,6 @@ def freeze_manifest(config, rows, folds, root):
             "num_classes", config.model.get("output_size", config.training.get("num_classes"))
         ),
         "transforms": OmegaConf.to_container(config.data.transforms, resolve=True),
-        "aggregation": config.aggregation,
-        "top_k": config.top_k,
         "fold_sha256": hashlib.sha256(table).hexdigest(),
         "input_type": config.data.input_type,
         "image_size": list(size) if hasattr(size, "__iter__") else size,
@@ -235,13 +232,3 @@ def write_predictions(path, ids, probabilities):
         writer.writerow(columns)
         for i, probs in enumerate(probabilities.tolist()):
             writer.writerow([ids[i], probs.index(max(probs)), *probs])
-
-
-def write_volumes(path, volumes):
-    with Path(path).open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        n = len(next(iter(volumes.values()))["probs"])
-        fields = ("fold", "target", "prediction", "num_slices")
-        writer.writerow(["volume_id", *fields, *(f"prob_{i}" for i in range(n))])
-        for key, row in volumes.items():
-            writer.writerow([key, *(row[field] for field in fields), *row["probs"].tolist()])

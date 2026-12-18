@@ -10,30 +10,12 @@ if not __package__:
 
 from configs import CONFIG_DIR, EXECUTION_WHITELIST, instantiate
 from source.dataset.io import (
-    check_groups,
     check_prediction,
     fold_id,
     oof_fold_numbers,
     read_evaluation,
     read_rows,
 )
-
-
-def volume_rows(root, rows):
-    check_groups(rows)
-    predictions = read_rows(root / "oof_volume.csv", {"sample_id": "id"})
-    groups = {}
-    for row in rows.values():
-        group = groups.setdefault(row["volume_id"], {})
-        index = int(row["slice_id"])
-        if index in group:
-            raise ValueError(f"Duplicate slice_id in volume {row['volume_id']}")
-        group[index] = row
-    images = {}
-    for key, group in groups.items():
-        row = group[sorted(group)[len(group) // 2]]
-        images[str(key)] = dict(row, target=row.get("volume_target") or row.get("target"))
-    return images, predictions
 
 
 def labels(fo, row):
@@ -57,12 +39,7 @@ def load_oof(config):
     if settings.get("task") != "classification":
         raise ValueError("Expected a classification run")
     names = {number: fold for fold, number in oof_fold_numbers(rows).items()}
-    if config.level == "volume":
-        rows, predictions = volume_rows(root, rows)
-    elif config.level == "sample":
-        predictions = read_rows(root / "oof.csv", {"sample_id": "id"})
-    else:
-        raise ValueError("Use level=sample or level=volume for volume classification")
+    predictions = read_rows(root / "oof.csv", {"sample_id": "id"})
     selected = []
     selected_fold = fold_id(config.fold) if config.fold is not None else None
     for idx, pred in predictions.items():
@@ -76,9 +53,9 @@ def load_oof(config):
             pred["confidence"] = float(pred[f"prob_{pred['prediction']}"])
         if selected_fold is not None and pred["fold"] != selected_fold:
             continue
-        row = rows.get(str(idx) if config.level == "volume" else idx)
+        row = rows.get(idx)
         if not pred.get("target"):
-            raise ValueError("Missing slice labels; use level=volume")
+            raise ValueError("Missing target in OOF predictions")
         check_prediction(idx, row, pred)
         if "filepath" in pred and pred["filepath"] != row.get("filepath"):
             raise ValueError(f"Mismatched filepath: {idx}")
@@ -112,9 +89,8 @@ def samples(fo, rows, config):
         if str(path).lower().endswith(".npy"):
             raise ValueError("FiftyOne review requires image files")
         sample = fo.Sample(filepath=str(path), source_id=str(idx), fold=str(row["fold"]))
-        for field in ("volume_id", "slice_id", "group_id"):
-            if row.get(field):
-                sample[field] = row[field]
+        if row.get("group_id"):
+            sample["group_id"] = row["group_id"]
         sample["ground_truth"], sample["prediction"] = labels(fo, row)
         yield sample
 

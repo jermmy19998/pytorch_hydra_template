@@ -66,16 +66,18 @@ test -f data/demo/fold.csv || python source/gen_fold.py output=data/demo/fold.cs
 mkdir -p logs
 run=$(mktemp -d logs/mnist.XXXXXXXX)
 python source/train.py data.fold_csv=data/demo/fold.csv fold=1 trainer.accelerator=cpu epochs=1 logger=csv hydra.run.dir="$run"
-cat "$run/fold_1/checkpoints/best.json"
+cat "$run/fold_1/run.json"
 ```
 
-最佳权重默认保存在 `$run/fold_1/checkpoints/best.ckpt`，`best.json` 记录文件名、分数和轮次。所有选中折训练结束后，主进程依次读取每折的最佳权重，预测该折完整验证集。单折只读取本折。GrayAI 的 `OOF(summary=True)` 在 `compute()` 时显示各折样本数和总数，`save()` 将预测写入每折目录和运行目录的 `oof.csv`。
+最佳权重默认保存在 `$run/fold_1/checkpoints/best.ckpt`，`run.json` 记录最佳权重路径、分数和轮次。所有选中折训练结束后，主进程依次读取每折的最佳权重，预测该折完整验证集。单折只读取本折。GrayAI 的 `OOF(summary=True)` 在 `compute()` 时显示各折样本数和总数，`save()` 将预测写入每折目录和运行目录的 `oof.csv`。
 
-CSV 按选折顺序和折内清单顺序排列，列为 `id,fold,target,pred_0,pred_1,…`，其中 `pred_*` 是分类概率。只有体积标签时样本表省略 `target`，体积结果见 `oof_volume.csv`。数字折号保持不变，命名折从最大数字折号之后依次编号。`fold.csv` 保留原名，`analyze.py` 自动还原。关闭最佳权重保存时跳过 OOF，不使用 `last` 替代。
+CSV 按选折顺序和折内清单顺序排列，列为 `id,fold,target,pred_0,pred_1,…`，其中 `pred_*` 是分类概率。数字折号保持不变，命名折从最大数字折号之后依次编号。`fold.csv` 保留原名，`analyze.py` 自动还原。关闭最佳权重保存时跳过 OOF，不使用 `last` 替代。
 
-在 [callbacks.yaml](configs/callbacks/callbacks.yaml) 设置 `model_checkpoint.extension`，或在命令行传 `callbacks.model_checkpoint.extension=pt`。GrayAI 的 `SaveCheckpoint` 将 `.pt` 保存为原生 `state_dict`，`.ckpt` 保存模型（`model`）和训练组件，`.torchscript` 保存可用 `torch.jit.load` 加载的推理模型。推理和 OOF 只需要权重文件。
+在 [callbacks.yaml](configs/callbacks/callbacks.yaml) 设置 `model_checkpoint.format`，或在命令行传 `callbacks.model_checkpoint.format=pt`。GrayAI 的 `SaveCheckpoint` 将 `.pt` 保存为原生 `state_dict`，`.ckpt` 保存模型（`model`）和训练组件，`.torchscript` 保存可用 `torch.jit.load` 加载的推理模型。推理和 OOF 只需要权重文件。
 
-完整续训时请同时保留权重和对应的 `.resume` 文件，例如 `last.ckpt` 与 `last.ckpt.resume`。`ckpt_path` 仍指向权重文件。配套文件包含早停状态、随机数状态、数据指纹以及权重格式未包含的训练状态。`save_weights_only: true` 和轮内验证产生的权重不带续训文件。
+默认 `save_strategy=best_last` 保留最佳权重和最近一次完成验证的轮次。设置 `callbacks.model_checkpoint.save_strategy=all` 会额外保存 `epoch-0.ckpt` 等文件。轮内验证只记录指标。轮末验证决定早停和权重保存。早停和保存共用 `metric.monitor`。`patience=0` 表示第一次未改善就停止。
+
+续训时将 `ckpt_path` 指向单个 `.ckpt`。GrayAI 恢复训练组件和轮次。请沿用原来的折和配置，模板不再校验数据和配置。早停重新计数，随机状态不恢复，步数按已完成轮数和当前每轮更新次数估算。若历史最佳权重未被刷新，OOF 和推理索引会继续引用原文件。原目录缺失历史最佳权重时，从续训轮次重新选优。`.pt` 和 `.torchscript` 仅用于推理。
 
 ## 接入自己的分类数据
 
@@ -102,7 +104,7 @@ CSV 按选折顺序和折内清单顺序排列，列为 `id,fold,target,pred_0,p
 
 `train_one_epoch()` 和 `valid_one_epoch()` 都返回 `(scores, loss, logits, targets)`。默认 `scores` 为 `{"acc": ...}`，关闭指标时为 `{}`。`loss` 是按样本数加权的整轮平均损失。训练入口将损失和指标一起记录，例如 `val/loss` 和 `val/acc`。自定义指标名可以写成 `head/quality`，再设置 `metric.monitor=val/head/quality` 和 `metric.mode` 用于早停和保存权重。
 
-`logits` 和 `targets` 是按本进程实际处理的批次顺序拼接的 CPU 张量，已脱离计算图。分布式训练会同步指标和损失，各进程只保留自己的输出。默认 [OOF](source/engine/engine.py) 和体积聚合通过 `predictions_from_logits()` 将原始分类分数转换为概率。独立推理的 [CSV 写入](source/dataset/io.py) 保留 `prediction` 和 `prob_*` 列。
+`logits` 和 `targets` 是按本进程实际处理的批次顺序拼接的 CPU 张量，已脱离计算图。分布式训练会同步指标和损失，各进程只保留自己的输出。默认 [OOF](source/engine/engine.py) 通过 `predictions_from_logits()` 将原始分类分数转换为概率。独立推理的 [CSV 写入](source/dataset/io.py) 保留 `prediction` 和 `prob_*` 列。
 
 ## 数据与训练
 
@@ -126,13 +128,13 @@ python source/train.py --info defaults-tree
 python source/train.py epochs=7 --cfg job --resolve -p scheduler
 ```
 
-[数据配置](configs/data/data.yaml) 用 `/schema/schema@_here_` 把列映射加载到 `data` 下。默认只计算 `acc`。只有体积标签且启用聚合时，验证和 OOF 按体积计算指标。验证批次上限会自动延长到完整体积。分折与训练、推理共用 [Hydra 日志配置](configs/hydra/hydra.yaml)，终端和 `logs/gen_fold_<时间戳>/gen_fold.log` 会显示分折策略及每折样本数。用 `hydra.run.dir` 可指定日志目录，`output` 单独指定折分 CSV 的路径。导出使用 [hydra/hydra.yaml](configs/hydra/hydra.yaml) 中的 `cli` 配置。
+[数据配置](configs/data/data.yaml) 用 `/schema/schema@_here_` 把列映射加载到 `data` 下。默认只计算 `acc`。分折与训练、推理共用 [Hydra 日志配置](configs/hydra/hydra.yaml)，终端和 `logs/gen_fold_<时间戳>/gen_fold.log` 会显示分折策略及每折样本数。用 `hydra.run.dir` 可指定日志目录，`output` 单独指定折分 CSV 的路径。导出使用 [hydra/hydra.yaml](configs/hydra/hydra.yaml) 中的 `cli` 配置。
 
 Hydra 直接调用 `timm.create_model`，通过 `model.model_name=resnet18` 切换网络。默认使用单通道，不下载预训练权重。旧全连接模型使用 `model=dense`。推理和导出需要匹配训练时的模型配置，导出也可指定 `config=/path/to/resolved.yaml`。
 
 **已有分折表就直接传 `data.fold_csv=路径`**，训练不会重新分折。新划分从 1 开始，已有的 `0`、`03`、`valid` 等编号原样保留。固定划分为 `train` 和 `valid` 时，只跑 `fold=valid`。
 
-文件路径相对于 CSV。省略 `sample_id` 时默认使用 `filepath`，同一文件的多个切片需各自指定唯一 ID。
+文件路径相对于 CSV。省略 `sample_id` 时默认使用 `filepath`，同一文件的多个样本需各自指定唯一 ID。
 
 ```bash
 python source/train.py data.fold_csv=data/demo/fold.csv fold=all lr=0.001 epochs=10 batch_size=128
@@ -180,22 +182,11 @@ python source/train.py data.fold_csv=$folds fold=1 logger=csv,swanlab scheduler=
 
 </details>
 
-<details>
-<summary>按组汇总 2D 图片预测</summary>
-
-每张图片独立训练和推理。同一 `volume_id` 的图片放在同一折，提供 `slice_id` 和 `volume_target`。可通过 `aggregation=mean` 汇总每组预测。
-
-```bash
-python source/train.py data.fold_csv=data/slices.csv num_classes=2 aggregation=mean
-```
-
-</details>
-
 ## 推理与错误分析
 
 推理默认使用 MNIST 测试集。自有图片可传 `input_dir` 或 `input_csv`，模型和 `num_classes` 保持与训练一致。使用 `cv_dir` 时，推理从 `checkpoints.json` 选择权重，无需先生成 OOF。
 
-FiftyOne 默认按置信度从高到低展示错分样本。`mode=all` 查看全部样本，`launch=false` 仅打印指标和前 10 个样本 ID，`level=volume` 用中间切片展示整卷分类结果。
+FiftyOne 默认按置信度从高到低展示错分样本。`mode=all` 查看全部样本，`launch=false` 仅打印指标和前 10 个样本 ID。
 
 ```bash
 python source/inference.py cv_dir="$run" output_file="$run/predictions.csv"
@@ -252,7 +243,7 @@ python source/export_onnx.py --help
 <summary>配置预设</summary>
 
 ```text
-  model                 mobilenetv3_small_050 (timm) | resnet18 | dense (legacy 2D) | volume (3D)
+  model                 mobilenetv3_small_050 (timm) | resnet18 | dense (legacy 2D)
   optimizer             adamw (default) | adam
   scheduler             cosine (default) | plateau; use '~scheduler' to disable
   loss                  cross_entropy (default)
@@ -298,7 +289,6 @@ python source/export_onnx.py --help
   transforms.valid.transforms              validation, OOF and inference
   data.transforms       inherits transforms
   snapshot              bool (true); save source and resolved settings per fold
-  strict_resume         bool (true), check active settings and world size in addition to the fold manifest
   hash_files            bool (false), include file contents in the digest once per run (requires filepath)
   output_policy         error (default) | overwrite; use a fresh directory for resume
   ckpt_path             null (default) | checkpoint path; resume one split only
@@ -309,8 +299,6 @@ python source/export_onnx.py --help
   tags                  string list ([]); e.g. 'tags=[baseline,aug]'
   task_name             string (train); controls the log filename
   run_id                string (generated from time, model, metric, seed, LR and batch size)
-  aggregation           none (default) | mean | max | topk_mean | weighted_mean | vote
-  top_k                 positive integer (5); topk_mean uses up to this many slices
   oof                   true (default) | false
                         Exports held-out predictions. Does not toggle epoch validation.
                         Fast dev runs skip OOF. No separate test switch.
@@ -329,8 +317,7 @@ python source/export_onnx.py --help
   data.image_size            28 (default) | positive integer | [H,W]
   CSV column overrides       null (canonical name) or original header for each key:
                              data.columns.sample_id, data.columns.filepath, data.columns.fold,
-                             data.columns.target, data.columns.group_id, data.columns.volume_id,
-                             data.columns.slice_id, data.columns.volume_target, data.columns.weight
+                             data.columns.target, data.columns.group_id
   data.batch_size            positive global integer (128), divisible by world size
   data.num_workers           integer >= 0 (0)
   data.pin_memory            bool (false)
@@ -401,28 +388,13 @@ python source/export_onnx.py --help
 <summary>进度条、模型保存与早停</summary>
 
 ```text
-  callbacks.model_checkpoint.dirpath           directory (output_dir/checkpoints) | null
-  callbacks.model_checkpoint.filename          name template without extension (best) | null
-  callbacks.model_checkpoint.extension         ckpt (default) | pt | torchscript for best, last and archives
-  callbacks.model_checkpoint.monitor           logged key (metric.monitor) | null
-  callbacks.model_checkpoint.mode              min | max (metric.mode)
-  callbacks.model_checkpoint.save_top_k        -1 (all) | 0 (none) | positive integer (1)
-  callbacks.model_checkpoint.save_last         bool (true) | null (off)
-  callbacks.model_checkpoint.save_weights_only bool (false); true prevents full resume
-  callbacks.model_checkpoint.every_n_epochs    N >= 1 (1, every epoch) | null (off)
-  callbacks.model_checkpoint.keep_last_n       null (unlimited) | N >= 1; keep N archives
-  callbacks.model_checkpoint.auto_insert_metric_name  bool (false)
-  +callbacks.model_checkpoint.verbose           bool (false)
-  callbacks.early_stopping.monitor             logged key (metric.monitor); required standalone
-  callbacks.early_stopping.mode                min | max (metric.mode)
-  callbacks.early_stopping.patience            integer >= 0 (100 validation checks)
-  callbacks.early_stopping.min_delta           number (0.0)
-  +callbacks.early_stopping.strict              bool (true)
-  +callbacks.early_stopping.check_finite        bool (true)
-  callbacks.early_stopping.stopping_threshold  null (off) | number
-  +callbacks.early_stopping.divergence_threshold  null (off) | number
-  callbacks.early_stopping.check_on_train_epoch_end  null (auto) | true | false
-  +callbacks.early_stopping.verbose             bool (false)
+  callbacks.model_checkpoint.directory        output_dir/checkpoints
+  callbacks.model_checkpoint.format           ckpt (default) | pt | torchscript
+  callbacks.model_checkpoint.save_strategy    best_last (default) | all
+  callbacks.model_checkpoint.mode             min | max (metric.mode)
+  callbacks.early_stopping.mode               min | max (metric.mode)
+  callbacks.early_stopping.patience           tolerated non-improving checks (100)
+  callbacks.early_stopping.min_delta          minimum improvement (0.0)
 ```
 
 </details>
@@ -511,7 +483,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.13.0},
+  version = {0.14.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

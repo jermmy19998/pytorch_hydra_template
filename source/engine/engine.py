@@ -1,6 +1,7 @@
 """Plain PyTorch training and evaluation loops. No Hydra, callbacks or experiment setup required."""
 
 from contextlib import nullcontext
+from copy import deepcopy
 from math import isfinite
 from pathlib import Path
 
@@ -225,31 +226,26 @@ def evaluate_oof(config, jobs, results, rows, device):
     from source.utils.logging import log_oof, report_cv
     from source.utils.runtime import amp_dtype_for
 
-    from .checkpoint import prediction_weights
+    from .checkpoint import load_weights
     from .loss import build_loss
 
     root = Path(config.paths.output_dir)
     numbers = oof_fold_numbers(rows)
     oof = OOF(summary=True)
-    volume_oof = OOF() if config.aggregation != "none" else None
     single = len(jobs) == 1
     if single:
         model = results[jobs[0].training.fold]["model"]
+        original = {
+            k: v.to("cpu", copy=True) if torch.is_tensor(v) else deepcopy(v)
+            for k, v in model.state_dict().items()
+        }
+        training = model.training
     else:
         model = build_model(config.model, restore=True).to(device)
         dataset = dataset_constructor(config.data, rows)
     criterion = build_loss(config.loss, device)
     dtype = amp_dtype_for(device, config.trainer.precision)
     table = []
-
-    def add_fold(collector, path, fold, probs, targets, ids):
-        collector.update(numbers[fold], probs, targets, ids)
-        if single:
-            collector.save(path)
-        else:
-            part = OOF()
-            part.update(numbers[fold], probs, targets, ids)
-            part.save(path)
 
     for job in jobs:
         fold = job.training.fold
@@ -264,32 +260,27 @@ def evaluate_oof(config, jobs, results, rows, device):
             else dataset(held, transform=valid_transform(job.data.transforms))
         )
         loader = build_loader(valid, job.data)
-        with prediction_weights(model, best, restore=single):
+        try:
+            load_weights(model, best)
             scores, loss, logits, targets = engine.valid_one_epoch(
                 model, loader, criterion, device, metrics=job.metric, amp_dtype=dtype
             )
+        finally:
+            if single:
+                model.load_state_dict(original)
+                model.train(training)
         probs = predictions_from_logits(logits)
         if not torch.isfinite(probs).all():
             raise ValueError(f"Non-finite predictions for fold {fold}")
         for key, label in zip(held, targets.tolist(), strict=True):
             check_prediction(key, held[key], {"fold": fold, "target": label})
 
-        folder = Path(job.paths.output_dir)
-        if volume_oof is not None:
-            from .aggregation import evaluate_volumes
-
-            scores, groups, volume_only = evaluate_volumes(
-                list(held.values()), probs, scores, config.aggregation, config.top_k, config.metric
-            )
-            group_probs = torch.stack([row["probs"] for row in groups.values()])
-            labels = torch.tensor([row["target"] for row in groups.values()])
-            add_fold(
-                volume_oof, folder / "oof_volume.csv", fold, group_probs, labels, list(groups)
-            )
-            if volume_only:
-                targets = None
-
-        add_fold(oof, folder / "oof.csv", fold, probs, targets, list(held))
+        ids = list(held)
+        oof.update(numbers[fold], probs, targets, ids)
+        part = oof if single else OOF()
+        if not single:
+            part.update(numbers[fold], probs, targets, ids)
+        part.save(Path(job.paths.output_dir) / "oof.csv")
         scores = {"loss": loss, **scores}
         log_oof(job, result, scores)
         table.append(
@@ -303,13 +294,6 @@ def evaluate_oof(config, jobs, results, rows, device):
 
     merged = oof.compute()
     oof.save(root / "oof.csv")
-    volume_count = 0
-    if volume_oof is not None:
-        volume_oof.save(root / "oof_volume.csv")
-        grouped = volume_oof.compute()
-        volume_count = len(grouped.ids)
-        if merged.targets is None:
-            merged = grouped
     accuracy = metric(config.metric)
     scores = {"acc": accuracy(merged.preds, merged.targets).item()} if accuracy is not None else {}
-    return report_cv(config, table, scores, len(rows), volume_count)
+    return report_cv(config, table, scores, len(rows))

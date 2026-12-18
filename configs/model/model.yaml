@@ -19,7 +19,3 @@ resnet18:
   pretrained: true
   in_chans: "${data.in_chans}"
   num_classes: "${oc.select:training.num_classes,${oc.select:num_classes}}"
-
-volume:
-  _target_: source.models.model.VolumeClassifier
-  num_classes: "${oc.select:training.num_classes,${oc.select:num_classes}}"

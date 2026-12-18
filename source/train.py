@@ -11,7 +11,8 @@ from pathlib import Path
 import hydra
 import torch
 from accelerate.utils import broadcast_object_list, set_seed
-from grayai.callbacks import Timer
+from grayai.callbacks import EMA, SWA, Timer
+from grayai.utils import resume_training
 from omegaconf import DictConfig
 
 if not __package__:
@@ -22,14 +23,7 @@ from source import engine
 from source.dataset import dataloader
 from source.dataset.dataset import build_datasets
 from source.dataset.io import fingerprint, freeze_manifest, resolve_folds, training_rows
-from source.engine.averaging import build_average
-from source.engine.callbacks import (
-    TrainingEvents,
-    build_checkpoint,
-    build_early_stopping,
-    save_training,
-)
-from source.engine.checkpoint import evaluation_model, prepare_checkpoint
+from source.engine.callbacks import TrainingEvents
 from source.engine.engine import evaluate_oof, validate_accumulation
 from source.engine.loss import build_loss
 from source.engine.scheduler import build_scheduler, step_scheduler
@@ -40,15 +34,20 @@ from source.utils.logging import open_outputs, run_metadata, summarize_run, writ
 
 
 def train(config: DictConfig):
+    settings, options = config.training, config.trainer
+    if settings.ema and settings.swa:
+        raise ValueError("Choose ema=true or swa=true, not both")
+    if settings.swa and not 1 <= settings.swa_start <= settings.epochs:
+        raise ValueError("swa_start is a one-based epoch in the training range")
+    validate_accumulation(options.accumulate_grad_batches)
+    if options.check_val_every_n_epoch < 1:
+        raise ValueError("check_val_every_n_epoch must be positive")
+
     rows = training_rows(config.data)
     folds = resolve_folds(config, rows)
     if config.ckpt_path and len(folds) != 1:
         raise ValueError("Resume requires exactly one fold")
 
-    options = config.trainer
-    validate_accumulation(options.accumulate_grad_batches)
-    if options.check_val_every_n_epoch < 1:
-        raise ValueError("check_val_every_n_epoch must be positive")
     parallel = runtime.parallel_devices(options, folds)
     accelerator = None if parallel else runtime.build_accelerator(options)
     root = Path(config.paths.output_dir)
@@ -82,7 +81,7 @@ def train(config: DictConfig):
     oof_scores = {}
     if config.oof and not options.fast_dev_run:
         saving = (config.get("callbacks") or {}).get("model_checkpoint")
-        if saving and saving.save_top_k:
+        if saving:
             device = runtime.build_device(options) if parallel else accelerator.device
             oof_scores = evaluate_oof(config, jobs, results, rows, device)
         else:
@@ -94,9 +93,9 @@ def train(config: DictConfig):
     return scores, results[folds[0]] if len(folds) == 1 else {"folds": results}
 
 
-def validate(model, loader, count, progress, evaluate, batch):
+def validate(model, loader, count, progress, batch):
     items = dataloader.batches(loader, count, progress, "val")
-    scores, loss, _, _ = evaluate(model, items, **batch)
+    scores, loss, _, _ = engine.valid_one_epoch(model, items, **batch)
     return {"loss": loss, **scores}
 
 
@@ -117,7 +116,28 @@ def build_fold(config, rows, accelerator, manifest):
     train_count = dataloader.batch_count(
         len(train_loader), dataloader.batch_limit(options, "train")
     )
-    return split, train_loader, valid_loader, train_count, model, network, optimizer
+    updates = ceil(train_count / options.accumulate_grad_batches)
+    scheduler = build_scheduler(config.get("scheduler"), optimizer, updates)
+    ema = EMA(model, decay=settings.ema_decay) if settings.ema else None
+    swa = None
+    if settings.swa:
+        swa = SWA(
+            model,
+            optimizer,
+            start_epoch=settings.swa_start - 1,
+            swa_lr=settings.swa_lr,
+            anneal_epochs=settings.swa_anneal_epochs,
+        )
+    components = {
+        "model": model,
+        "optimizer": optimizer,
+        # timm's Plateau wrapper omits the patience and cooldown counters.
+        "scheduler": getattr(scheduler, "lr_scheduler", scheduler),
+        "scaler": accelerator.scaler,
+        "ema_model": ema,
+        "swa_model": swa,
+    }
+    return split, train_loader, valid_loader, train_count, network, scheduler, components
 
 
 def train_fold(
@@ -125,18 +145,12 @@ def train_fold(
 ):
     settings, options = config.training, config.trainer
     device = accelerator.device
-    split, train_loader, valid_loader, train_count, model, network, optimizer = build_fold(
+    split, train_loader, valid_loader, train_count, network, scheduler, components = build_fold(
         config, rows, accelerator, manifest
     )
+    model, optimizer = components["model"], components["optimizer"]
+    ema, swa = components["ema_model"], components["swa_model"]
     val_count = dataloader.batch_count(len(valid_loader), dataloader.batch_limit(options, "val"))
-    evaluate = engine.valid_one_epoch
-    if config.aggregation != "none":
-        from source.engine.aggregation import validation_plan
-
-        records = split.train_records if options.overfit_batches else split.valid_records
-        evaluate, val_count = validation_plan(
-            records, val_count, config.data.batch_size, config.aggregation, config.top_k
-        )
 
     batch = {
         "criterion": build_loss(config.loss, device),
@@ -144,31 +158,11 @@ def train_fold(
         "metrics": config.metric,
         "amp_dtype": runtime.amp_dtype_for(device, options.precision),
     }
-    updates = ceil(train_count / options.accumulate_grad_batches)
-    scheduler = build_scheduler(config.get("scheduler"), optimizer, updates)
-    average = build_average(model, optimizer, settings)
-    callbacks = {} if options.fast_dev_run else config.get("callbacks") or {}
-    saving = callbacks.get("model_checkpoint")
-    checkpoint = build_checkpoint(saving) if saving else None
-    early = build_early_stopping(callbacks.get("early_stopping"))
+    callbacks = {} if options.fast_dev_run else instantiate(config.get("callbacks")) or {}
+    checkpoint = callbacks.get("model_checkpoint")
     run = dict(
         run_metadata(config), data_sha256=data_hash, best_model_path=None, last_model_path=None
     )
-    start, step, best, make_state = prepare_checkpoint(
-        config,
-        checkpoint,
-        run,
-        accelerator=accelerator,
-        model=model,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        average=average,
-        scaler=accelerator.scaler,
-        early=early,
-        device=device,
-        data=split.metadata,
-    )
-
     with ExitStack() as stack:
         if options.detect_anomaly:
             stack.enter_context(torch.autograd.detect_anomaly())
@@ -178,44 +172,63 @@ def train_fold(
         events = TrainingEvents(
             config.metric.monitor,
             config.metric.mode,
-            early,
             callbacks.get("early_stopping"),
             progress,
             loggers,
             options.check_finite,
-            step=step,
-            best=best,
         )
-        save = partial(save_training, checkpoint, saving, events, make_state, accelerator)
+        start = 0
+        if config.ckpt_path:
+            path = Path(config.ckpt_path)
+            if path.suffix != ".ckpt":
+                raise ValueError("Training resume requires a .ckpt file")
+            horizon = getattr(scheduler, "t_initial", None)
+            start = resume_training(source=path, checkpoint=checkpoint, **components)
+            events.step = start * ceil(train_count / options.accumulate_grad_batches)
+            if horizon is not None and scheduler.t_initial != horizon:
+                scheduler.t_initial = horizon
+                if swa is None or swa.swa_model is None:
+                    if scheduler.t_in_epochs:
+                        scheduler.step(start)
+                    else:
+                        scheduler.step_update(events.step)
+            if checkpoint:
+                best = path if checkpoint.best_epoch == start - 1 else path.with_name("best.ckpt")
+                if best.is_file():
+                    events.best = checkpoint.best_score
+                    run.update(
+                        best_model_path=str(best.resolve()),
+                        best_score=events.best,
+                        best_epoch=checkpoint.best_epoch,
+                    )
+                else:
+                    logging.getLogger(__name__).warning(
+                        "Missing %s. Ranking resumed epochs only.", best
+                    )
+                    checkpoint = instantiate(config.callbacks.model_checkpoint)
+
+        validation_model = ema.finalize() if ema is not None else model
+        if swa is not None and swa.swa_model is not None:
+            validation_model = swa.swa_model.module
 
         def on_update():
             events.step += 1
-            if settings.ema:
-                average.step()
+            if ema is not None:
+                ema.step()
             if scheduler and config.scheduler.interval == "step" and not swa_active:
                 scheduler.step_update(events.step)
 
         def on_validation(index=None):
             mid_epoch = index is not None
             if mid_epoch and (index == train_count or index % interval):
-                return False
+                return
             scores = None
             if accelerator.is_main_process:
-                scores = validate(
-                    evaluation_model(model, average),
-                    valid_loader,
-                    val_count,
-                    progress,
-                    evaluate,
-                    batch,
-                )
+                scores = validate(validation_model, valid_loader, val_count, progress, batch)
                 network.train()
             if accelerator.use_distributed:
                 scores = broadcast_object_list([scores])[0]
-            stopped = events.on_validation(scores, mid_epoch=mid_epoch)
-            if mid_epoch and checkpoint:
-                save(mid_epoch=True)
-            return stopped
+            events.record("val", scores, mid_epoch=mid_epoch)
 
         epochs = 1 if options.fast_dev_run else settings.epochs
         interval = dataloader.batch_count(train_count, options.val_check_interval)
@@ -229,7 +242,7 @@ def train_fold(
             should_validate = (
                 options.fast_dev_run or (epoch + 1) % options.check_val_every_n_epoch == 0
             )
-            swa_active = settings.swa and epoch + 1 >= settings.swa_start
+            swa_active = swa is not None and epoch >= swa.start_epoch
             items = dataloader.batches(train_loader, train_count, progress, "train")
             scores, loss, _, _ = engine.train_one_epoch(
                 network,
@@ -243,16 +256,26 @@ def train_fold(
                 **batch,
             )
             events.record("train", {"loss": loss, **scores})
-            if settings.swa and average.step(epoch):
-                average.finalize(islice(train_loader, train_count), device=device)
-            if should_validate and not events.stopped:
+            if swa is not None and swa.step(epoch):
+                validation_model = swa.finalize(islice(train_loader, train_count), device=device)
+            if should_validate:
                 on_validation()
             if scheduler and config.scheduler.interval == "epoch" and not swa_active:
-                step_scheduler(
-                    scheduler, config.scheduler, events.current, events.validated, epoch
+                step_scheduler(scheduler, config.scheduler, events.current, should_validate, epoch)
+            if checkpoint and should_validate and accelerator.is_main_process:
+                weights = (
+                    components if checkpoint.format == "ckpt" else {"model": validation_model}
                 )
-            if checkpoint:
-                save()
+                paths = checkpoint.save(
+                    epoch=epoch, score=events.current[events.monitor], **weights
+                )
+                run["last_model_path"] = str(paths["last"])
+                if "best" in paths:
+                    run.update(
+                        best_model_path=str(paths["best"]),
+                        best_score=checkpoint.best_score,
+                        best_epoch=checkpoint.best_epoch,
+                    )
             elapsed = timer.stop()
             if progress:
                 progress.end_epoch(elapsed, events.best != previous)

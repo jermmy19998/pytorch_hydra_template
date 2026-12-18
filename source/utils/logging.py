@@ -2,8 +2,10 @@ import csv
 import json
 import os
 import re
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 from grayai.callbacks import CSVLogger, ProgressBar, SwanLabLogger, WandBLogger
@@ -99,11 +101,10 @@ def hyperparameters(config, model, run):
 
     hparams = dict(run)
     hparams["epochs"] = config.training.epochs
-    fields = ("model", "optimizer", "scheduler", "loss", "metric", "data", "trainer", "top_k")
+    fields = ("model", "optimizer", "scheduler", "loss", "metric", "data", "trainer")
     fields += ("callbacks", "task_name", "tags", "ckpt_path")
 
     hparams.update(resolved_fields(config, fields))
-    hparams["aggregation"] = config.get("aggregation", "none")
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     hparams["model/params/total"] = total
@@ -112,10 +113,17 @@ def hyperparameters(config, model, run):
     return redact(hparams)
 
 
+@contextmanager
+def atomic_output(path):
+    path = Path(path)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        output = Path(temp) / path.name
+        yield output
+        output.replace(path)
+
+
 def log_csv(logger, prefix, step, values):
     """Keep earlier rows when a new stage introduces columns in GrayAI's fixed schema."""
-    from source.engine.checkpoint import atomic_output
-
     path = logger.path
     row = {prefix + k if k != "epoch" else k: v for k, v in values.items()}
     if path.exists():
@@ -166,7 +174,7 @@ def log_oof(job, result, scores):
     result["metrics"].update(values)
 
 
-def report_cv(config, table, scores, total, volume_count):
+def report_cv(config, table, scores, total):
     from source.dataset.io import write_table
 
     root = Path(config.paths.output_dir)
@@ -184,7 +192,6 @@ def report_cv(config, table, scores, total, volume_count):
             "folds": [row["fold"] for row in table],
             "complete": samples == total,
             "samples": samples,
-            "volumes": volume_count,
             "monitor": config.metric.monitor,
             "mean_score": mean.item(),
             "std_score": std.item(),
@@ -225,7 +232,6 @@ def save_snapshot(config, run):
     """Give GrayAI only the training files and this fold's resolved configuration."""
     import hashlib
     import shutil
-    from tempfile import TemporaryDirectory
 
     from grayai.utils import snapshot
 
@@ -278,7 +284,7 @@ def replay_job(job, fold):
     job["output_policy"] = "error"
     checkpoint = (job.get("callbacks") or {}).get("model_checkpoint")
     if checkpoint:
-        checkpoint["dirpath"] = "${paths.output_dir}/checkpoints"
+        checkpoint["directory"] = "${paths.output_dir}/checkpoints"
     for logger in (job.get("logger") or {}).values():
         if logger and "save_dir" in logger:
             logger["save_dir"] = "${paths.output_dir}"
@@ -307,7 +313,5 @@ def open_outputs(config, model, run, stack, concurrent):
 
 
 def write_report(path, data):
-    from source.engine.checkpoint import atomic_output
-
     with atomic_output(path) as tmp:
         tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")

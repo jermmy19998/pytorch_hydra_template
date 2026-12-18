@@ -221,10 +221,8 @@ def test_oof_calls_validation_on_full_fold(cfg_train, tiny_mnist, tmp_path, monk
     assert metrics["oof/custom"].item() == 0.75
     assert metrics["cv/mean"] == metrics["oof/loss"]
     assert metrics["val/loss_best"] == metrics["val/loss"]
-    from source.engine.checkpoint import _load_checkpoint
-
-    state = _load_checkpoint(objects["best_model_path"], resume=True)
-    assert state["monitor"] == "val/loss" and state["mode"] == "min"
+    state = torch.load(objects["best_model_path"], weights_only=True)
+    assert objects["monitor"] == "val/loss" and state["mode"] == "min"
     assert state["best_score"] == pytest.approx(metrics["val/loss"].item())
     assert len(rows(tmp_path / "oof.csv")) == 7
     assert rows(tmp_path / "cv_results.csv")[0]["oof/custom"] == "0.75"
@@ -247,17 +245,17 @@ def test_fold_without_oof(cfg_train, tiny_mnist, tmp_path):
     assert not (tmp_path / "cv_summary.json").exists()
 
 
-def test_last_only_fold_index(cfg_train, tiny_mnist, tmp_path):
-    """Last-only runs remain usable for inference without claiming a best checkpoint."""
+def test_best_fold_index_without_oof(cfg_train, tiny_mnist, tmp_path):
+    """Index the selected best weights even when OOF is disabled."""
     from source.inference import resolve_checkpoints
 
     configure(cfg_train, tiny_mnist, [3, 0])
-    cfg_train.callbacks.model_checkpoint.save_top_k = 0
+    cfg_train.oof = False
     cfg_train.snapshot = False
     _, objects = train(cfg_train)
-    assert all(not result["best_model_path"] for result in objects["folds"].values())
+    assert all(result["best_model_path"] for result in objects["folds"].values())
     assert resolve_checkpoints(OmegaConf.create({"cv_dir": str(tmp_path)}))[0] == [
-        tmp_path / f"fold_{fold}/checkpoints/last.ckpt" for fold in (3, 0)
+        tmp_path / f"fold_{fold}/checkpoints/best.ckpt" for fold in (3, 0)
     ]
 
 
@@ -267,7 +265,7 @@ def test_oof_requires_folds(cfg_train):
         train(cfg_train)
 
 
-def test_csv_volume_pipeline(cfg_train, tmp_path):
+def test_grouped_image_csv_pipeline(cfg_train, tmp_path):
     from hydra import compose, initialize
 
     from source.analyze import load_oof
@@ -278,12 +276,12 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
     run = tmp_path / "run"
     with manifest.open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["uid", "image", "cv", "volume_id", "slice_id", "volume_target"])
+        writer.writerow(["uid", "image", "cv", "group_id", "target"])
         for v in range(5):
             for z in (1, 0):
                 name = f"v{v}_{z}.png"
                 Image.new("L", (12, 12), color=v * 35 + z).save(tmp_path / name)
-                writer.writerow([f"{v:02}_{z}", name, "A" if v < 2 else 7, f"V{v}", z, v % 2])
+                writer.writerow([f"{v:02}_{z}", name, "A" if v < 2 else 7, f"G{v}", v % 2])
     original = manifest.read_bytes()
     configure(cfg_train, tmp_path, "all")
     cfg_train.paths.output_dir = str(run)
@@ -292,18 +290,15 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
     cfg_train.data.columns.filepath = "image"
     cfg_train.data.columns.fold = "cv"
     cfg_train.model.num_classes = 2
-    cfg_train.aggregation = "topk_mean"
-    cfg_train.top_k = 1
     scores, _ = train(cfg_train)
     assert manifest.read_bytes() == original
     assert "oof/acc" in scores and "val/acc" in scores
-    assert len(rows(run / "oof_volume.csv")) == 5
     assert len(rows(run / "oof.csv")) == 10
-    assert all("target" not in r for r in rows(run / "oof.csv"))
+    assert all("target" in r for r in rows(run / "oof.csv"))
     assert len(rows(run / "fold_A/oof.csv")) == 4
     assert len(rows(run / "fold_7/oof.csv")) == 6
     summary = json.loads((run / "cv_summary.json").read_text())
-    assert summary["complete"] and summary["volumes"] == 5
+    assert summary["complete"] and summary["samples"] == 10
     assert float(scores["oof/acc"]) == pytest.approx(summary["oof_accuracy"])
     saved = read_rows(run / "fold.csv")
     assert saved["00_0"]["fold"] == "A"
@@ -312,21 +307,16 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
         cfg = compose(
             config_name="analyze",
             overrides=[
-                "level=volume",
                 "launch=false",
                 f"cv_dir={run}",
                 f"paths.output_dir={tmp_path}/result",
             ],
         )
-        _, volumes = load_oof(cfg)
-        assert len(volumes) == 5
-        assert all(row["slice_id"] == "1" for row in volumes)
-        assert sum(v["target"] == v["prediction"] for v in volumes) / 5 == pytest.approx(
-            summary["oof_accuracy"]
-        )
-        cfg.level = "sample"
-        with pytest.raises(ValueError, match="slice labels"):
-            load_oof(cfg)
+        _, samples = load_oof(cfg)
+        assert len(samples) == 10
+        assert len({row["group_id"] for row in samples}) == 5
+        accuracy = sum(row["target"] == row["prediction"] for row in samples) / len(samples)
+        assert accuracy == pytest.approx(summary["oof_accuracy"])
         opts = [
             f"cv_dir={run}",
             f"input_csv={run}/fold.csv",
@@ -337,8 +327,8 @@ def test_csv_volume_pipeline(cfg_train, tmp_path):
         job = compose(config_name="inference", overrides=opts)
         assert len(resolve_checkpoints(job)[0]) == 1
         assert inference(job).shape == (10, 2)
-        assert len(rows(tmp_path / "pred_volume.csv")) == 5
-        (run / "fold.csv").write_text((run / "fold.csv").read_text().replace("V1", "V9"))
+        assert len(rows(tmp_path / "pred.csv")) == 10
+        (run / "fold.csv").write_text((run / "fold.csv").read_text().replace("G1", "G9"))
         with pytest.raises(ValueError, match="changed"):
             resolve_checkpoints(job)
         with pytest.raises(ValueError, match="changed"):
@@ -365,32 +355,6 @@ def test_fold_csv_generation_and_protection(tmp_path):
     path.write_text("sample_id,fold\nfoo,1\nfoo,2\n")
     with pytest.raises(ValueError, match="Duplicate"):
         read_rows(path)
-
-
-@pytest.mark.parametrize(
-    ("method", "expected"),
-    [("mean", 0.4), ("max", 0.8), ("topk_mean", 0.55), ("vote", 1 / 3), ("weighted_mean", 0.8)],
-)
-def test_volume_pooling(method, expected):
-    from source.engine.aggregation import pool
-
-    probs = pool([[0.9, 0.1], [0.2, 0.8], [0.7, 0.3]], method, 2, [0, 1, 0])
-    assert probs[1] == pytest.approx(expected)
-    assert probs.sum() == pytest.approx(1)
-
-
-def test_grouped_image_review_checks_fold_boundaries(tmp_path):
-    from source.analyze import volume_rows
-
-    (tmp_path / "oof_volume.csv").write_text("id,fold,target,pred_0,pred_1\nv,1,0,1,0\n")
-    records = {i: {"volume_id": "v", "fold": 1, "slice_id": i} for i in (2, 0, 1)}
-    images, _ = volume_rows(tmp_path, records)
-    assert images["v"]["slice_id"] == 1
-    with pytest.raises(ValueError, match="Duplicate slice_id"):
-        volume_rows(tmp_path, {**records, 3: records[0]})
-    records[0]["fold"] = 2
-    with pytest.raises(ValueError, match="crosses folds"):
-        volume_rows(tmp_path, records)
 
 
 def test_inference_protects_input(tmp_path):
@@ -477,8 +441,8 @@ def test_rgb_rectangular_directory_and_unlabeled_csv(cfg_train, tmp_path):
     cfg_train.paths.output_dir = str(tmp_path / "continued")
     cfg_train.training.epochs = 2
     Image.new("RGB", (37, 26), "red").save(images / "0.png")
-    with pytest.raises(ValueError, match="data_sha256"):
-        train(cfg_train)
+    _, resumed = train(cfg_train)
+    assert resumed["data_sha256"] != objects["data_sha256"]
 
 
 def test_overfit_does_not_change_oof_data(cfg_train, tmp_path):
@@ -525,7 +489,7 @@ def test_oof_reads_selected_best_only_after_training(
 
     configure(cfg_train, tiny_mnist, folds)
     cfg_train.snapshot = False
-    cfg_train.callbacks.model_checkpoint.extension = "pt"
+    cfg_train.callbacks.model_checkpoint.format = "pt"
     paths = []
     load = checkpoint.load_weights
 
@@ -641,7 +605,7 @@ def test_grayai_named_folds_roundtrip(cfg_train, tmp_path):
         ("0", "7"),
         ("2", "7"),
     ]
-    _, held = load_oof(SimpleNamespace(cv_dir=tmp_path, level="sample", fold="valid"))
+    _, held = load_oof(SimpleNamespace(cv_dir=tmp_path, fold="valid"))
     assert [r["sample_id"] for r in held] == [1, 3]
     assert all(r["fold"] == "valid" for r in held)
 
@@ -653,22 +617,10 @@ def test_oof_sample_weighted_loss(cfg_train):
         {"fold": 0, "samples": 3, "oof/loss": 1.0, "oof/acc": 1.0},
         {"fold": 1, "samples": 1, "oof/loss": 3.0, "oof/acc": 0.0},
     ]
-    scores = report_cv(cfg_train, table, {"acc": 0.75}, 4, 0)
+    scores = report_cv(cfg_train, table, {"acc": 0.75}, 4)
     assert scores["cv/mean"] == 0.5
     assert scores["oof/acc"] == 0.75
     assert scores["oof/loss"] == 1.5
-
-
-def test_volume_metric_receives_probabilities_and_whole_volumes():
-    from source.engine.aggregation import complete_batches, evaluate_volumes
-
-    records = [
-        {"volume_id": v, "volume_target": y} for v, y in zip("ABAB", [0, 1, 0, 1], strict=True)
-    ]
-    assert complete_batches(records, 1, 2) == 2
-    probs = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.7, 0.3], [0.6, 0.4]])
-    scores, _, _ = evaluate_volumes(records, probs, {"acc": 1.0}, "mean", 1, None)
-    assert scores == {"acc": 0.5}
 
 
 def test_inference_cannot_overwrite_input_image(tmp_path):
@@ -691,23 +643,6 @@ def test_inference_cannot_overwrite_input_image(tmp_path):
     with pytest.raises(FileExistsError, match="input image"):
         inference(cfg)
     assert img.read_bytes() == original
-
-
-def test_multiclass_topk_and_volume_csv(tmp_path):
-    from source.dataset.io import write_volumes
-    from source.engine.aggregation import aggregate, pool
-
-    probabilities = torch.tensor([[0.7, 0.1, 0.2], [0.1, 0.3, 0.6]], dtype=torch.float64)
-    pooled = pool(probabilities, "topk_mean", 5, None)
-    torch.testing.assert_close(pooled, probabilities.mean(dim=0))
-    records = [{"volume_id": "v", "target": 0}] * 2
-    volumes = aggregate(records, probabilities, "max", 1)
-    expected = torch.tensor([0.7, 0.3, 0.6], dtype=torch.float64) / 1.6
-    torch.testing.assert_close(volumes["v"]["probs"], expected)
-    path = tmp_path / "volume.csv"
-    write_volumes(path, volumes)
-    row = rows(path)[0]
-    assert [float(row[f"prob_{i}"]) for i in range(3)] == pytest.approx(expected.tolist())
 
 
 def test_metric_uses_independent_state_for_each_pass():

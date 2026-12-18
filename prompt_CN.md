@@ -177,7 +177,7 @@ project/
 
 #### Model
 
-- `source/models/volume_classifier.py`
+- `source/models/model.py`
 - `source/models/components/`
 
 允许：
@@ -307,9 +307,7 @@ project/
 
 - `source/engine/callbacks.py`
 - `source/engine/checkpoint.py`
-- `source/engine/averaging.py`
 - `source/engine/scheduler.py`
-- `source/engine/aggregation.py`
 
 #### 工具模块
 
@@ -536,7 +534,7 @@ project/
 - `configs/data/data.yaml`
 - `source/dataset/dataset.py`
 - `source/dataset/transforms.py`
-- `source/models/volume_classifier.py`
+- `source/models/model.py`
 - `source/models/components/`
 - `source/engine/loss.py`
 - `source/engine/metrics.py`

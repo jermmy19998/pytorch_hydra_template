@@ -13,20 +13,16 @@ inference:
     batch_size: "${batch_size}"
     num_workers: "${num_workers}"
 
-  aggregation: auto
-  top_k: null
-
 export:
   config: null
   checkpoint: ???
   output: model.onnx
-  shape: "${cv.shape:${oc.select:model.in_chans,${data.in_chans}},${data.image_size},${data.input_type}}"
+  shape: "${cv.shape:${oc.select:model.in_chans,${data.in_chans}},${data.image_size}}"
 
 analyze:
   task_name: analyze
   cv_dir: null
   fold: null
-  level: sample
   mode: errors
   launch: true
   port: 5151

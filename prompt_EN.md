@@ -179,7 +179,7 @@ Requirements:
 
 #### Model
 
-- `source/models/volume_classifier.py`
+- `source/models/model.py`
 - `source/models/components/`
 
 Allowed:
@@ -309,9 +309,7 @@ The following files are core infrastructure and must remain unchanged by default
 
 - `source/engine/callbacks.py`
 - `source/engine/checkpoint.py`
-- `source/engine/averaging.py`
 - `source/engine/scheduler.py`
-- `source/engine/aggregation.py`
 
 #### Utility Modules
 
@@ -540,7 +538,7 @@ Allowed files:
 - `configs/data/data.yaml`
 - `source/dataset/dataset.py`
 - `source/dataset/transforms.py`
-- `source/models/volume_classifier.py`
+- `source/models/model.py`
 - `source/models/components/`
 - `source/engine/loss.py`
 - `source/engine/metrics.py`

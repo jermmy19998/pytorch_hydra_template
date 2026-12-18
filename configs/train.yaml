@@ -42,15 +42,12 @@ gen_fold:
 
 # Resume and save
 ckpt_path: null
-strict_resume: true
 hash_files: false
 snapshot: true
 output_policy: error
 
 # Validation and out-of-fold predictions
 oof: true
-aggregation: none
-top_k: 5
 
 trainer:
   accelerator: auto
