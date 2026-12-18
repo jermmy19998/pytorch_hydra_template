@@ -69,9 +69,13 @@ python source/train.py data.fold_csv=data/demo/fold.csv fold=1 trainer.accelerat
 cat "$run/fold_1/checkpoints/best.json"
 ```
 
-最佳权重默认保存在 `$run/fold_1/checkpoints/best.ckpt`，`best.json` 记录文件名、分数和轮次。`$run/oof.csv` 保存验证折的折外预测。
+最佳权重默认保存在 `$run/fold_1/checkpoints/best.ckpt`，`best.json` 记录文件名、分数和轮次。所有选中折训练结束后，主进程依次读取每折的最佳权重，预测该折完整验证集。单折只读取本折。GrayAI 的 `OOF(summary=True)` 在 `compute()` 时显示各折样本数和总数，`save()` 将预测写入每折目录和运行目录的 `oof.csv`。
 
-在 [callbacks.yaml](configs/callbacks/callbacks.yaml) 的 `model_checkpoint.extension` 中选择 `ckpt`、`pt` 或 `torchscript`，也可在训练命令中加 `callbacks.model_checkpoint.extension=pt`。最佳、末轮、排名和定期存档共用这个后缀。`ckpt` 和 `pt` 使用 PyTorch 字典，权重在 `state_dict` 中。`torchscript` 要求模型支持脚本化，可用 `torch.jit.load` 加载。三种格式默认都能从完整的末轮文件续训。仅做部署时可设 `save_weights_only: true`，省去续训状态。
+CSV 按选折顺序和折内清单顺序排列，列为 `id,fold,target,pred_0,pred_1,…`，其中 `pred_*` 是分类概率。只有体积标签时样本表省略 `target`，体积结果见 `oof_volume.csv`。数字折号保持不变，命名折从最大数字折号之后依次编号。`fold.csv` 保留原名，`analyze.py` 自动还原。关闭最佳权重保存时跳过 OOF，不使用 `last` 替代。
+
+在 [callbacks.yaml](configs/callbacks/callbacks.yaml) 设置 `model_checkpoint.extension`，或在命令行传 `callbacks.model_checkpoint.extension=pt`。GrayAI 的 `SaveCheckpoint` 将 `.pt` 保存为原生 `state_dict`，`.ckpt` 保存模型（`model`）和训练组件，`.torchscript` 保存可用 `torch.jit.load` 加载的推理模型。推理和 OOF 只需要权重文件。
+
+完整续训时请同时保留权重和对应的 `.resume` 文件，例如 `last.ckpt` 与 `last.ckpt.resume`。`ckpt_path` 仍指向权重文件。配套文件包含早停状态、随机数状态、数据指纹以及权重格式未包含的训练状态。`save_weights_only: true` 和轮内验证产生的权重不带续训文件。
 
 ## 接入自己的分类数据
 
@@ -81,7 +85,7 @@ cat "$run/fold_1/checkpoints/best.json"
 |---|---|
 | [dataset.py](source/dataset/dataset.py) | 在 `FoldDataset.read()` 读取图像，`target()` 读取整数标签。 |
 | [train.yaml](configs/train.yaml) | 在 `defaults` 中选择 [损失](configs/loss) 和 [准确率](configs/metric/metric.yaml)。 |
-| [oof.py](source/engine/oof.py) | 按验证清单顺序保存折外预测，检查重复、缺失样本并合并各折。 |
+| [GrayAI OOF](source/engine/engine.py) | 按验证清单顺序保存折外预测，检查重复、缺失样本并合并各折。 |
 | [engine.py](source/engine/engine.py) | 训练和验证共用 `forward_batch()`，推理也复用 `model_output()` 和 `predictions_from_logits()`。 |
 
 自定义 `data.dataset._target_` 接收以样本 ID 为键、保持 CSV 顺序的映射 `rows` 和 `transform`，推理时还会传入 `predict=True`。验证集和推理集须保持清单顺序。目录推理支持灰度和 RGB 图片。
@@ -90,15 +94,15 @@ cat "$run/fold_1/checkpoints/best.json"
 
 [loss.py](source/engine/loss.py) 每折创建一次损失函数，按样本数加权计算平均损失。[metrics.py](source/engine/metrics.py) 中的 `metric()` 通过 Hydra 实例化 [metric.acc](configs/metric/metric.yaml) 配置的 `MulticlassAccuracy`。默认采用 `average: micro`，即预测正确的样本占比。训练、验证和 OOF 分别累计，合并各折后重新计算整体准确率。
 
-默认按 `val/acc` 选择最佳权重。设置 `metric.monitor=val/loss metric.mode=min` 可改为按验证损失选优，日志仍记录损失和准确率。此时删除 `metric.acc` 可只记录损失。训练中的验证受 `trainer.limit_val_batches` 和 `trainer.overfit_batches` 控制。OOF 在每折训练结束后覆盖整个验证折，设置 `oof=false` 仍会正常验证。
+默认按 `val/acc` 选择最佳权重。设置 `metric.monitor=val/loss metric.mode=min` 可改为按验证损失选优，日志仍记录损失和准确率。此时删除 `metric.acc` 可只记录损失。训练中的验证受 `trainer.limit_val_batches` 和 `trainer.overfit_batches` 控制。OOF 在所选折全部训练结束后覆盖各自完整的验证集，设置 `oof=false` 仍会正常验证。
 
 ### 更换任务时的输出约定
 
 默认示例是 2D 分类。[engine.py](source/engine/engine.py) 的 `model_output()` 从模型返回值中取分类分数。张量直接使用，字典取 `logits`，元组或列表取第一项。若主输出在别处，改这里即可同步训练、验证和推理。多个输出共同参与损失时，在 `forward_batch()` 中处理。
 
-每轮向训练入口返回不带阶段前缀的指标字典。例如 `{"loss": 0.3, "head": {"quality": 0.8}}` 在验证时记录为 `val/loss` 和 `val/head/quality`。数值可以是数字或单元素张量。把 `metric.monitor` 设成 `val/head/quality` 并设置 `metric.mode` 后，默认早停和保存权重都会跟随。各项分数由任务代码计算。
+`train_one_epoch()` 和 `valid_one_epoch()` 都返回 `(scores, loss, logits, targets)`。默认 `scores` 为 `{"acc": ...}`，关闭指标时为 `{}`。`loss` 是按样本数加权的整轮平均损失。训练入口将损失和指标一起记录，例如 `val/loss` 和 `val/acc`。自定义指标名可以写成 `head/quality`，再设置 `metric.monitor=val/head/quality` 和 `metric.mode` 用于早停和保存权重。
 
-预测和标签与日志指标分开传递。验证在 `return_predictions=True` 时返回 `(scores, predictions, targets)`。默认 [OOF](source/engine/oof.py) 和 [CSV 写入](source/dataset/io.py) 使用分类概率和整数标签。任务改变预测含义时，在任务侧定义如何合并和保存预测。日志、快照、早停和权重保存不读取预测张量。
+`logits` 和 `targets` 是按本进程实际处理的批次顺序拼接的 CPU 张量，已脱离计算图。分布式训练会同步指标和损失，各进程只保留自己的输出。默认 [OOF](source/engine/engine.py) 和体积聚合通过 `predictions_from_logits()` 将原始分类分数转换为概率。独立推理的 [CSV 写入](source/dataset/io.py) 保留 `prediction` 和 `prob_*` 列。
 
 ## 数据与训练
 
@@ -110,7 +114,7 @@ cat "$run/fold_1/checkpoints/best.json"
 
 准备好 `data/fold.csv` 后，运行 `python source/train.py`。在 [train.yaml](configs/train.yaml) 中直接选择训练组件。默认使用 AdamW、余弦调度和 CSV。运行 `python -m pip install -e '.[swanlab]'` 后，使用 `logger=swanlab` 离线记录，追加 `logger.swanlab.mode=online` 可在线记录。
 
-训练时自动打印配置并隐藏 Python 警告。主进程使用 [GrayAI](https://graymedicalcomputinglaboratory.github.io/Gray/api/callbacks/index.html?lang=zh-CN) 显示模型摘要和训练进度。每轮计时和可选的 EMA 也使用 GrayAI。`callbacks` 控制早停和权重保存，`logger=[]` 可关闭实验记录。
+训练时用 `grayai.utils.log_config` 打印配置并隐藏 Python 警告。[日志配置](configs/logger/logger.yaml) 通过 Hydra 选择 GrayAI 的 `CSVLogger`、`SwanLabLogger` 和 `WandBLogger`。每折的 `csv/metrics.csv` 记录训练、验证和 OOF 指标。OOF 在训练跟踪会话结束后执行，结果写入本地 CSV 和交叉验证报告。每折的 `csv/hparams.yaml` 保存训练参数。主进程使用 [GrayAI](https://graymedicalcomputinglaboratory.github.io/Gray/api/callbacks/index.html?lang=zh-CN) 显示模型摘要和训练进度。每轮计时、可选的 EMA、早停（`EarlyStopping`）和权重保存（`SaveCheckpoint`）也使用 GrayAI。`callbacks` 控制早停和权重保存，`logger=[]` 可关闭实验记录。
 
 用 [train.yaml](configs/train.yaml) 选择组件，临时调整可直接用命令行覆盖。例如 `model=resnet18` 只切换到[预训练 ResNet18](configs/model/model.yaml)，学习率、训练轮数和记录方式仍沿用训练配置。首次运行可能下载权重。
 
@@ -213,18 +217,18 @@ python source/inference.py cv_dir=logs/cv input_csv=data/unseen.csv num_classes=
 <details>
 <summary>续训、快照复现与导出</summary>
 
+使用 `swa=true swa_start=3 swa_lr=0.0001` 从第 3 轮开始由 GrayAI 更新平均权重并接管学习率调度。`swa_anneal_epochs` 默认是 10。EMA 与 SWA 互斥。
+
 余弦和 Plateau 都使用 timm 内置的线性预热。在 [scheduler.yaml](configs/scheduler/scheduler.yaml) 的 `_shared_` 中设置 `warmup_epochs` 和 `warmup_lr`。默认关闭预热。设为 `warmup_epochs: 2` 时，前两轮从 `warmup_lr` 升到 `training.lr`。余弦调度的 `T_max` 包含预热轮数，默认跟随 `training.epochs`。使用 `scheduler.interval=step` 时按实际优化器更新次数推进。延长训练时，学习率按已完成的进度在新曲线上重新定位。
 
-续训使用完整的 `last.ckpt` 和原划分，`epochs` 是目标总轮数。`run.json` 记录权重和本地源码快照的位置。只解压可信快照，原数据、环境和权重需另行保留。
+续训使用完整的 `last.ckpt` 和原划分，`epochs` 是目标总轮数。`run.json` 记录权重和本地源码快照的位置。GrayAI 将快照保存在每折的 `repro/snapshot/` 目录，重复保存时自动编号。仅在可信快照中运行复现命令，原数据、环境和权重需另行保留。
 
 ```bash
 fold="$run/fold_1"
 python source/train.py fold=1 data.fold_csv="$run/fold.csv" ckpt_path="$fold/checkpoints/last.ckpt" epochs=3 trainer.accelerator=cpu
 python -m pip install -e '.[onnx]'
 python source/export_onnx.py checkpoint="$fold/checkpoints/best.ckpt" output=model.onnx 'shape=[1,28,28]'
-archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$fold/run.json")
-work=$(mktemp -d)
-python -m zipfile -e "$archive" "$work"
+work=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$fold/run.json")
 (cd "$work" && python source/train.py --config-name replay)
 ```
 
@@ -280,6 +284,8 @@ python source/export_onnx.py --help
   training.ema_decay     number in [0,1) (0.999)
   training.swa           bool (false), average at epoch end, mutually exclusive with EMA
   training.swa_start     first SWA epoch (1, one-based)
+  training.swa_lr        GrayAI SWALR target (training.lr)
+  training.swa_anneal_epochs  epochs to reach swa_lr (10)
   CLI shorthand          omit training. for any of the above, or use workers= for num_workers
 
   project_name          shared SwanLab and W&B project name (torch-hydra-template)
@@ -291,7 +297,7 @@ python source/export_onnx.py --help
   transforms.train.transforms.1.p          vertical flip probability (0)
   transforms.valid.transforms              validation, OOF and inference
   data.transforms       inherits transforms
-  snapshot              bool (true); archive source and resolved settings per fold
+  snapshot              bool (true); save source and resolved settings per fold
   strict_resume         bool (true), check active settings and world size in addition to the fold manifest
   hash_files            bool (false), include file contents in the digest once per run (requires filepath)
   output_policy         error (default) | overwrite; use a fresh directory for resume
@@ -505,7 +511,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.12.0},
+  version = {0.13.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

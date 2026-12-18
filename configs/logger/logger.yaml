@@ -1,10 +1,11 @@
 csv:
-  _target_: source.utils.logging.CSVLogger
+  _target_: grayai.callbacks.CSVLogger
   save_dir: "${paths.output_dir}"
   name: csv
   prefix: ""
 
 swanlab:
+  _target_: grayai.callbacks.SwanLabLogger
   project: "${project_name}"
   mode: offline
   name: null
@@ -14,6 +15,7 @@ swanlab:
   job_type: "${task_name}"
 
 wandb:
+  _target_: grayai.callbacks.WandBLogger
   project: "${project_name}"
   save_dir: "${paths.output_dir}"
   offline: false

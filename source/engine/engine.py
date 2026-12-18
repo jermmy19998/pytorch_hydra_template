@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from math import isfinite
+from pathlib import Path
 
 import torch
 from accelerate.utils import concatenate, find_batch_size, send_to_device
@@ -33,6 +34,14 @@ def predictions_from_logits(logits):
 
 def _combine(batches):
     return concatenate(batches) if batches else torch.empty(0)
+
+
+def _epoch_result(loss_mean, accuracy, batches):
+    if not batches:
+        raise ValueError("No samples in epoch")
+    scores = {"acc": accuracy.compute().item()} if accuracy is not None else {}
+    logits, targets = concatenate(batches)
+    return scores, loss_mean.compute().item(), logits, targets
 
 
 def validate_accumulation(accumulation):
@@ -69,7 +78,7 @@ def train_one_epoch(
     check_finite=True,
     on_update=None,
 ):
-    """Average sample losses over each update, including a short final window."""
+    """Return scores, mean loss, and local CPU logits and targets in training order."""
     if accelerator is not None:
         accumulate_grad_batches = accelerator.gradient_accumulation_steps
     validate_accumulation(accumulate_grad_batches)
@@ -87,6 +96,7 @@ def train_one_epoch(
     backward = accelerator.backward if accelerator else torch.autograd.backward
     # Accelerate divides the loss in backward. A batch limit can end before the loader does.
     divisor = accelerator.gradient_accumulation_steps if accelerator else 1
+    batches = []
     samples = 0
     for step, (batch, update) in enumerate(_updates(loader, accumulate_grad_batches), 1):
         size = find_batch_size(batch)
@@ -106,11 +116,11 @@ def train_one_epoch(
                 if accelerator
                 else torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)
             ):
-                loss, outputs, targets = forward_batch(model, batch, criterion, device)
+                loss, logits, targets = forward_batch(model, batch, criterion, device)
             loss_mean.update(loss.detach().float().expand(size))
             if accuracy is not None:
-                accuracy.update(outputs.detach(), targets)
-            del outputs, targets
+                accuracy.update(logits.detach(), targets)
+            batches.append((logits.detach().cpu(), targets.detach().cpu()))
             if check_finite:
                 ok = torch.isfinite(loss.detach())
                 finite = ok if finite is None else finite & ok
@@ -135,12 +145,7 @@ def train_one_epoch(
         samples = 0
         if on_batch_end is not None and on_batch_end(step):
             break
-    if not loss_mean.update_called:
-        raise ValueError("No samples in epoch")
-    scores = {"loss": loss_mean.compute().item()}
-    if accuracy is not None:
-        scores["acc"] = accuracy.compute().item()
-    return scores
+    return _epoch_result(loss_mean, accuracy, batches)
 
 
 def _optimizer_step(
@@ -175,32 +180,21 @@ def valid_one_epoch(
     *,
     amp_dtype=None,
     metrics=None,
-    return_predictions=False,
 ):
-    """Return scores, optionally with local predictions and targets in loader order."""
+    """Return scores, mean loss, and local CPU logits and targets in validation order."""
     model.eval()
     device = torch.device(device)
     loss_mean = MeanMetric(sync_on_compute=False, nan_strategy="disable").to(device)
     accuracy = send_to_device(metric(metrics), device)
-    predictions, labels = [], []
+    batches = []
     for batch in loader:
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             loss, logits, targets = forward_batch(model, batch, criterion, device)
         loss_mean.update(loss.float().expand(find_batch_size(batch)))
         if accuracy is not None:
             accuracy.update(logits, targets)
-        if return_predictions:
-            predictions.append(send_to_device(predictions_from_logits(logits), "cpu"))
-            labels.append(send_to_device(targets, "cpu"))
-
-    if not loss_mean.update_called:
-        raise ValueError("No samples in epoch")
-    scores = {"loss": loss_mean.compute().item()}
-    if accuracy is not None:
-        scores["acc"] = accuracy.compute().item()
-    if return_predictions:
-        return scores, _combine(predictions), _combine(labels)
-    return scores
+        batches.append((logits.detach().cpu(), targets.detach().cpu()))
+    return _epoch_result(loss_mean, accuracy, batches)
 
 
 @torch.inference_mode()
@@ -216,3 +210,106 @@ def predict_one_epoch(model, loader, device, *, amp_dtype=None):
             logits = model_output(model, inputs)
         outputs.append(send_to_device(predictions_from_logits(logits), "cpu"))
     return _combine(outputs)
+
+
+def evaluate_oof(config, jobs, results, rows, device):
+    """Run each selected best checkpoint on its full held-out split after training."""
+    from grayai.inference import OOF
+
+    from source import engine
+    from source.dataset.dataloader import build_loader
+    from source.dataset.dataset import dataset_constructor
+    from source.dataset.io import check_prediction, oof_fold_numbers
+    from source.dataset.transforms import valid_transform
+    from source.models.model import build_model
+    from source.utils.logging import log_oof, report_cv
+    from source.utils.runtime import amp_dtype_for
+
+    from .checkpoint import prediction_weights
+    from .loss import build_loss
+
+    root = Path(config.paths.output_dir)
+    numbers = oof_fold_numbers(rows)
+    oof = OOF(summary=True)
+    volume_oof = OOF() if config.aggregation != "none" else None
+    single = len(jobs) == 1
+    if single:
+        model = results[jobs[0].training.fold]["model"]
+    else:
+        model = build_model(config.model, restore=True).to(device)
+        dataset = dataset_constructor(config.data, rows)
+    criterion = build_loss(config.loss, device)
+    dtype = amp_dtype_for(device, config.trainer.precision)
+    table = []
+
+    def add_fold(collector, path, fold, probs, targets, ids):
+        collector.update(numbers[fold], probs, targets, ids)
+        if single:
+            collector.save(path)
+        else:
+            part = OOF()
+            part.update(numbers[fold], probs, targets, ids)
+            part.save(path)
+
+    for job in jobs:
+        fold = job.training.fold
+        result = results[fold]
+        best = result["best_model_path"]
+        if not best:
+            raise ValueError(f"No best checkpoint for fold {fold}. Check the validation schedule.")
+        held = {key: row for key, row in rows.items() if row["fold"] == fold}
+        valid = (
+            result["split"].valid
+            if single
+            else dataset(held, transform=valid_transform(job.data.transforms))
+        )
+        loader = build_loader(valid, job.data)
+        with prediction_weights(model, best, restore=single):
+            scores, loss, logits, targets = engine.valid_one_epoch(
+                model, loader, criterion, device, metrics=job.metric, amp_dtype=dtype
+            )
+        probs = predictions_from_logits(logits)
+        if not torch.isfinite(probs).all():
+            raise ValueError(f"Non-finite predictions for fold {fold}")
+        for key, label in zip(held, targets.tolist(), strict=True):
+            check_prediction(key, held[key], {"fold": fold, "target": label})
+
+        folder = Path(job.paths.output_dir)
+        if volume_oof is not None:
+            from .aggregation import evaluate_volumes
+
+            scores, groups, volume_only = evaluate_volumes(
+                list(held.values()), probs, scores, config.aggregation, config.top_k, config.metric
+            )
+            group_probs = torch.stack([row["probs"] for row in groups.values()])
+            labels = torch.tensor([row["target"] for row in groups.values()])
+            add_fold(
+                volume_oof, folder / "oof_volume.csv", fold, group_probs, labels, list(groups)
+            )
+            if volume_only:
+                targets = None
+
+        add_fold(oof, folder / "oof.csv", fold, probs, targets, list(held))
+        scores = {"loss": loss, **scores}
+        log_oof(job, result, scores)
+        table.append(
+            {
+                "fold": fold,
+                "samples": len(held),
+                "checkpoint": best,
+                **{f"oof/{key}": float(value) for key, value in scores.items()},
+            }
+        )
+
+    merged = oof.compute()
+    oof.save(root / "oof.csv")
+    volume_count = 0
+    if volume_oof is not None:
+        volume_oof.save(root / "oof_volume.csv")
+        grouped = volume_oof.compute()
+        volume_count = len(grouped.ids)
+        if merged.targets is None:
+            merged = grouped
+    accuracy = metric(config.metric)
+    scores = {"acc": accuracy(merged.preds, merged.targets).item()} if accuracy is not None else {}
+    return report_cv(config, table, scores, len(rows), volume_count)

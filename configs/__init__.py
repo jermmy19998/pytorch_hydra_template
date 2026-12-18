@@ -38,9 +38,11 @@ EXECUTION_WHITELIST = (
     "torch.nn.Identity",
     "torch.nn.modules.linear.Identity",
     "torchmetrics.classification.*",
-    "source.engine.callbacks.EarlyStopping",
-    "source.engine.callbacks.ModelCheckpoint",
-    "source.utils.logging.CSVLogger",
+    "grayai.callbacks.EarlyStopping",
+    "grayai.callbacks.SaveCheckpoint",
+    "grayai.callbacks.CSVLogger",
+    "grayai.callbacks.SwanLabLogger",
+    "grayai.callbacks.WandBLogger",
 )
 
 # Direct Python calls and spawned workers may run outside @hydra.main.

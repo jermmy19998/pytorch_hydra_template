@@ -9,12 +9,19 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from configs import CONFIG_DIR, EXECUTION_WHITELIST, instantiate
-from source.dataset.io import check_groups, check_prediction, fold_id, read_evaluation, read_rows
+from source.dataset.io import (
+    check_groups,
+    check_prediction,
+    fold_id,
+    oof_fold_numbers,
+    read_evaluation,
+    read_rows,
+)
 
 
 def volume_rows(root, rows):
     check_groups(rows)
-    predictions = read_rows(root / "oof_volume.csv", {"sample_id": "volume_id"})
+    predictions = read_rows(root / "oof_volume.csv", {"sample_id": "id"})
     groups = {}
     for row in rows.values():
         group = groups.setdefault(row["volume_id"], {})
@@ -32,7 +39,7 @@ def volume_rows(root, rows):
 def labels(fo, row):
     prediction = row["prediction"]
     return fo.Classification(label=row["target"]), fo.Classification(
-        label=prediction, confidence=float(row[f"prob_{prediction}"])
+        label=prediction, confidence=row["confidence"]
     )
 
 
@@ -49,15 +56,24 @@ def load_oof(config):
     settings, rows = read_evaluation(root, required=True)
     if settings.get("task") != "classification":
         raise ValueError("Expected a classification run")
+    names = {number: fold for fold, number in oof_fold_numbers(rows).items()}
     if config.level == "volume":
         rows, predictions = volume_rows(root, rows)
     elif config.level == "sample":
-        predictions = read_rows(root / "oof.csv")
+        predictions = read_rows(root / "oof.csv", {"sample_id": "id"})
     else:
         raise ValueError("Use level=sample or level=volume for volume classification")
     selected = []
     selected_fold = fold_id(config.fold) if config.fold is not None else None
     for idx, pred in predictions.items():
+        if "pred_0" in pred:
+            pred["fold"] = names.get(pred["fold"], pred["fold"])
+            probs = [float(v) for k, v in pred.items() if k.startswith("pred_")]
+            label = probs.index(max(probs))
+            pred["prediction"] = str(label)
+            pred["confidence"] = probs[label]
+        elif "prediction" in pred:
+            pred["confidence"] = float(pred[f"prob_{pred['prediction']}"])
         if selected_fold is not None and pred["fold"] != selected_fold:
             continue
         row = rows.get(str(idx) if config.level == "volume" else idx)

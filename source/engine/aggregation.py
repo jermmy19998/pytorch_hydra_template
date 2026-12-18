@@ -2,6 +2,7 @@
 
 import torch
 
+from .engine import predictions_from_logits
 from .metrics import metric
 
 
@@ -81,7 +82,7 @@ def evaluate_volumes(records, probabilities, scores, method, top_k, metrics):
     volumes = aggregate(records, probabilities, method, top_k)
     volume_only = all(r.get("target") in (None, "") for r in records)
     if volume_only:
-        scores = {"loss": scores["loss"], **volume_scores(volumes, metrics)}
+        scores = volume_scores(volumes, metrics)
     return scores, volumes, volume_only
 
 
@@ -100,13 +101,12 @@ def complete_batches(records, count, batch_size):
 def validate_volumes(model, items, records, method, top_k, **batch):
     from source import engine
 
-    scores, probabilities, _ = engine.valid_one_epoch(
-        model, items, return_predictions=True, **batch
-    )
+    scores, loss, logits, targets = engine.valid_one_epoch(model, items, **batch)
+    probabilities = predictions_from_logits(logits)
     scores, _, _ = evaluate_volumes(
         records[: len(probabilities)], probabilities, scores, method, top_k, batch.get("metrics")
     )
-    return scores
+    return scores, loss, logits, targets
 
 
 def validation_plan(records, count, batch_size, method, top_k):

@@ -28,6 +28,8 @@ training:
   ema_decay: 0.999
   swa: false
   swa_start: 1
+  swa_lr: "${training.lr}"
+  swa_anneal_epochs: 10
 
 # Fold generation
 gen_fold:

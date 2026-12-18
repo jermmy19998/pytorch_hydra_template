@@ -156,6 +156,16 @@ def fingerprint(rows, manifest_hash):
     return checksum.hexdigest()
 
 
+def oof_fold_numbers(rows):
+    """GrayAI requires non-negative integers. Keep numeric folds and encode names after them."""
+    folds = {row["fold"] for row in rows.values()}
+    numbers = {fold: fold for fold in folds if isinstance(fold, int) and fold >= 0}
+    start = max(numbers, default=-1) + 1
+    for index, fold in enumerate(sorted(folds - numbers.keys(), key=sort_key), start):
+        numbers[fold] = index
+    return numbers
+
+
 def check_prediction(index, record, prediction):
     if not record or record["fold"] != fold_id(prediction["fold"]):
         raise ValueError(f"Unknown sample or mismatched fold: {index}")
@@ -205,7 +215,7 @@ def freeze_manifest(config, rows, folds, root):
     return settings["fold_sha256"]
 
 
-def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
+def write_predictions(path, ids, probabilities):
     import torch
 
     path = Path(path)
@@ -216,21 +226,15 @@ def write_predictions(path, ids, probabilities, *, fold=None, targets=None):
         or not torch.isfinite(probabilities).all()
     ):
         raise ValueError("Expected finite predictions")
-    if len(ids) != len(probabilities) or (targets is not None and len(targets) != len(ids)):
-        raise ValueError("Sample IDs, probabilities and targets must have equal lengths")
-    columns = ["sample_id"]
-    if targets is not None:
-        columns.extend(["fold", "target"])
-    columns.append("prediction")
+    if len(ids) != len(probabilities):
+        raise ValueError("Sample IDs and probabilities must have equal lengths")
+    columns = ["sample_id", "prediction"]
     columns.extend(f"prob_{i}" for i in range(probabilities.size(1)))
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(columns)
         for i, probs in enumerate(probabilities.tolist()):
-            meta = (
-                [fold, int(targets[i]) if str(targets[i]) else ""] if targets is not None else []
-            )
-            writer.writerow([ids[i], *meta, probs.index(max(probs)), *probs])
+            writer.writerow([ids[i], probs.index(max(probs)), *probs])
 
 
 def write_volumes(path, volumes):

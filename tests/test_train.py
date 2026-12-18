@@ -6,6 +6,7 @@ import torch
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, open_dict
 
+from source.engine.checkpoint import _load_checkpoint, resume_file
 from source.train import train
 
 
@@ -109,7 +110,10 @@ def test_checkpoint_extension(cfg_train, tmp_path, extension, monkeypatch):
         images = torch.randn(2, 1, 28, 28)
         torch.testing.assert_close(model(images), result["model"].eval()(images))
     else:
-        assert "optimizer" in torch.load(last, weights_only=True)
+        torch.testing.assert_close(
+            torch.load(last, weights_only=True), result["model"].state_dict()
+        )
+    assert "optimizer" in _load_checkpoint(last, resume=True)
 
     with hydra.initialize(config_path="../configs"):
         job = hydra.compose(config_name="inference")
@@ -148,11 +152,11 @@ def test_checkpoint_only(cfg_train):
         for param in model.parameters():
             param.zero_()
     load_weights(model, objects["best_model_path"])
-    scores = valid_one_epoch(
+    scores, loss, _, _ = valid_one_epoch(
         model, build_loader(objects["split"].valid, cfg_train.data), objects["criterion"], "cpu"
     )
     assert scores["acc"] == pytest.approx(trained["oof/acc"].item())
-    assert scores["loss"] == pytest.approx(trained["oof/loss"].item())
+    assert loss == pytest.approx(trained["oof/loss"].item())
 
 
 @pytest.mark.parametrize("arg", ["train=false", "+train=false", "test=false", "++test=true"])
@@ -170,8 +174,6 @@ def test_accelerate_folds(tmp_path, tiny_mnist):
     import os
     import subprocess
     import sys
-
-    import torch
 
     out = tmp_path / "shared"
     subprocess.run(
@@ -207,9 +209,9 @@ def test_accelerate_folds(tmp_path, tiny_mnist):
     )
     for fold in [0, 1]:
         folder = out / f"fold_{fold}"
-        state = torch.load(folder / "checkpoints/last.ckpt", map_location="cpu", weights_only=True)
+        state = _load_checkpoint(folder / "checkpoints/last.ckpt", resume=True)
         assert state["global_step"] == 2
-        assert state["scaler"] == {}
+        assert not state.get("scaler")
         assert len(state["rank_rng"]) == 2
         assert state["signature"]["world_size"] == 2
         assert not any(key.startswith("module.") for key in state["state_dict"])
@@ -243,7 +245,7 @@ def test_plain_training_without_optional_modules(cfg_train, monkeypatch):
     cfg_train.oof = cfg_train.snapshot = False
     cfg_train.callbacks = None
     cfg_train.scheduler = None
-    for module in ("source.engine.aggregation", "source.engine.oof", "source.utils.snapshot"):
+    for module in ("source.engine.aggregation", "grayai.inference", "grayai.utils.snapshot"):
         monkeypatch.setitem(sys.modules, module, None)
     scores, result = train(cfg_train)
     assert "val/acc" in scores and "oof/acc" not in scores
@@ -254,7 +256,7 @@ def test_plateau_resume_keeps_patience(cfg_train, tmp_path, monkeypatch):
     from source import engine
 
     def constant_scores(*args, **kwargs):
-        return {"loss": 1.0, "acc": 0.5}
+        return {"acc": 0.5}, 1.0, None, None
 
     monkeypatch.setattr(engine, "valid_one_epoch", constant_scores)
     HydraConfig().set_config(cfg_train)
@@ -305,3 +307,48 @@ def test_loss_only_training(cfg_train):
     scores, _ = train(cfg_train)
     assert {"train/loss", "val/loss", "oof/loss"} <= scores.keys()
     assert not any(key.endswith("/acc") for key in scores)
+
+
+def test_grayai_resume_early_stop_and_weights(cfg_train, tmp_path, monkeypatch):
+    from grayai.callbacks import SaveCheckpoint
+
+    HydraConfig().set_config(cfg_train)
+    cfg_train.snapshot = cfg_train.oof = False
+    cfg_train.training.epochs = 2
+    cfg_train.callbacks.early_stopping.patience = 2
+    monkeypatch.setattr("source.train.validate", lambda *args: {"acc": 0.5, "loss": 1.0})
+    train(cfg_train)
+    last = tmp_path / "fold_0/checkpoints/last.ckpt"
+    raw = torch.load(last, map_location="cpu", weights_only=True)
+    saver = SaveCheckpoint(tmp_path, mode="max", format="ckpt")
+    saver.load_state_dict(raw)
+    assert saver.best_score == 0.5 and saver.best_epoch == 0
+    assert "model" in raw and "optimizer" in raw
+    assert _load_checkpoint(last, resume=True)["early"]["num_bad_steps"] == 1
+    cfg_train.ckpt_path = str(last)
+    cfg_train.training.epochs = 5
+    cfg_train.paths.output_dir = str(tmp_path / "resumed")
+    _, resumed = train(cfg_train)
+    assert resumed["global_step"] == 3
+    resume_file(last).unlink()
+    resume_file(last).write_bytes(resume_file(last.with_name("best.ckpt")).read_bytes())
+    with pytest.raises(ValueError, match="does not match"):
+        _load_checkpoint(last, resume=True)
+    resume_file(last).unlink()
+    cfg_train.paths.output_dir = str(tmp_path / "missing")
+    with pytest.raises(ValueError, match="resume file"):
+        train(cfg_train)
+
+
+@pytest.mark.parametrize("extension", ["ckpt", "pt", "torchscript"])
+def test_grayai_weights_only(cfg_train, tmp_path, extension):
+    HydraConfig().set_config(cfg_train)
+    cfg_train.snapshot = False
+    cfg_train.callbacks.model_checkpoint.extension = extension
+    cfg_train.callbacks.model_checkpoint.save_weights_only = True
+    scores, result = train(cfg_train)
+    assert "oof/acc" in scores
+    assert not list(tmp_path.rglob("*.resume"))
+    state = _load_checkpoint(result["best_model_path"])
+    assert "optimizer" not in state
+    torch.testing.assert_close(state["state_dict"], result["model"].state_dict())

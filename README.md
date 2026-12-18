@@ -69,9 +69,13 @@ python source/train.py data.fold_csv=data/demo/fold.csv fold=1 trainer.accelerat
 cat "$run/fold_1/checkpoints/best.json"
 ```
 
-The selected weights default to `$run/fold_1/checkpoints/best.ckpt`. `best.json` records the filename, score and epoch. `$run/oof.csv` contains out-of-fold predictions for the held-out samples.
+The selected weights default to `$run/fold_1/checkpoints/best.ckpt`. `best.json` records the filename, score and epoch. After all selected folds finish training, the main process loads each selected fold’s best checkpoint and predicts its entire validation split. A single-fold run reads only that fold. GrayAI `OOF(summary=True)` prints per-fold and total sample counts on `compute()`. Its `save()` writes `oof.csv` in each fold directory and the run directory.
 
-Set `model_checkpoint.extension` in [callbacks.yaml](configs/callbacks/callbacks.yaml) to `ckpt`, `pt` or `torchscript`, or pass `callbacks.model_checkpoint.extension=pt` on the training command line. Best, last, ranked and periodic files share this extension. Both `ckpt` and `pt` store PyTorch dictionaries with weights under `state_dict`. TorchScript requires a scriptable model and supports `torch.jit.load`. All three formats support resume from a full last checkpoint. Set `save_weights_only: true` to omit training state for deployment.
+Rows follow the selected fold order and then the manifest order. The columns are `id,fold,target,pred_0,pred_1,…`, with class probabilities in `pred_*`. For volume-only labels, the sample CSV omits `target` and the volume results are in `oof_volume.csv`. Numeric folds keep their IDs. Named folds receive consecutive numbers after the largest numeric fold ID. The manifest keeps the names and `analyze.py` restores them. Disabling best checkpoints skips OOF. It never falls back to `last`.
+
+Set `model_checkpoint.extension` in [callbacks.yaml](configs/callbacks/callbacks.yaml) or pass `callbacks.model_checkpoint.extension=pt`. GrayAI `SaveCheckpoint` writes a plain `state_dict` for `.pt`, a model (`model`) and training components for `.ckpt`, or an inference module for `.torchscript` that loads with `torch.jit.load`. Inference and OOF only need the weight file.
+
+For full resume, keep the matching `.resume` file alongside the weights, for example `last.ckpt` and `last.ckpt.resume`. Point `ckpt_path` at the weights as before. The companion file holds early stopping and RNG state, the data fingerprint and training state missing from the weight format. Weights saved with `save_weights_only: true` or at mid-epoch validation have no resume file.
 
 ## Customize classification
 
@@ -81,7 +85,7 @@ If the model already fits your data, change only the parts you need:
 |---|---|
 | [dataset.py](source/dataset/dataset.py) | Read images in `FoldDataset.read()` and integer labels in `target()`. |
 | [train.yaml](configs/train.yaml) | Select a [loss](configs/loss) and [accuracy](configs/metric/metric.yaml) in `defaults`. |
-| [oof.py](source/engine/oof.py) | Save held-out predictions in validation order and check coverage when merging folds. |
+| [GrayAI OOF](source/engine/engine.py) | Save held-out predictions in validation order and check coverage when merging folds. |
 | [engine.py](source/engine/engine.py) | `forward_batch()` runs training and validation. `model_output()` and `predictions_from_logits()` also serve inference. |
 
 A custom `data.dataset._target_` receives a manifest-ordered mapping of sample IDs to rows and a `transform`. Inference also passes `predict=True`. Keep validation and inference samples in manifest order. Directory inference supports grayscale and RGB images.
@@ -96,9 +100,9 @@ The best checkpoint tracks `val/acc` by default. To select by validation loss, s
 
 The default example classifies 2D images. In [engine.py](source/engine/engine.py), `model_output()` takes a tensor directly, reads `logits` from a dictionary or takes the first element of a tuple or list. Change that selection once for training, validation and inference. When a loss needs multiple outputs, handle them in `forward_batch()`.
 
-Return a dictionary of named scores without stage prefixes. For example, `{"loss": 0.3, "head": {"quality": 0.8}}` produces `val/loss` and `val/head/quality` during validation. Each value must be a number or a single-element tensor. Set `metric.monitor=val/head/quality` and choose `metric.mode` to use that score for early stopping and checkpoint selection. Task code computes the scores.
+`train_one_epoch()` and `valid_one_epoch()` both return `(scores, loss, logits, targets)`. The default `scores` dictionary contains `acc` and is empty when metrics are disabled. The separate `loss` is the sample-weighted epoch mean. The training loop logs both, for example as `val/loss` and `val/acc`. For a custom score named `head/quality`, set `metric.monitor=val/head/quality` and choose `metric.mode` for early stopping and checkpoint selection.
 
-With `return_predictions=True`, validation returns `(scores, predictions, targets)`. The default [OOF](source/engine/oof.py) and [CSV writer](source/dataset/io.py) use class probabilities and integer labels. A different task defines how to merge and save predictions. Logging, snapshots, early stopping and checkpoints consume scores independently of prediction shapes.
+`logits` and `targets` are detached CPU tensors concatenated in local batch order. Distributed training synchronizes scores and loss while each process keeps its own outputs. [OOF](source/engine/engine.py) and volume aggregation convert raw logits to probabilities with `predictions_from_logits()`. The standalone inference [CSV writer](source/dataset/io.py) keeps the `prediction` and `prob_*` columns.
 
 ## Data and training
 
@@ -110,7 +114,7 @@ Set `ckpt_path`, `oof`, `training.ema` and `training.swa` in [train.yaml](config
 
 Prepare `data/fold.csv` and run `python source/train.py`. Select training components in [train.yaml](configs/train.yaml). The defaults are AdamW, cosine scheduling and CSV. Install `python -m pip install -e '.[swanlab]'` and select `logger=swanlab` for offline logging. Add `logger.swanlab.mode=online` for online logging.
 
-Training prints the configuration and hides Python warnings. The main process uses [GrayAI](https://graymedicalcomputinglaboratory.github.io/Gray/api/callbacks/index.html?lang=en) for model summaries and training progress. GrayAI also handles epoch timing and optional EMA updates. The `callbacks` group controls early stopping and checkpointing. Use `logger=[]` to disable experiment tracking.
+Training displays the configuration with `grayai.utils.log_config` and hides Python warnings. The [logger presets](configs/logger/logger.yaml) select GrayAI’s `CSVLogger`, `SwanLabLogger` and `WandBLogger` through Hydra. Each fold stores train, validation and OOF metrics in `csv/metrics.csv` and hyperparameters in `csv/hparams.yaml` when CSV logging is enabled. OOF runs after training trackers close and writes to local CSV and cross-validation reports. The main process uses [GrayAI](https://graymedicalcomputinglaboratory.github.io/Gray/api/callbacks/index.html?lang=en) for model summaries and training progress. GrayAI also handles epoch timing, optional EMA updates, early stopping (`EarlyStopping`) and weight saving (`SaveCheckpoint`). The `callbacks` group controls early stopping and checkpointing. Use `logger=[]` to disable experiment tracking.
 
 Select components in [train.yaml](configs/train.yaml) or override individual settings on the command line. For example, `model=resnet18` selects [pretrained ResNet18](configs/model/model.yaml) and keeps the configured learning rate, epoch count and logger. The first run may download weights.
 
@@ -211,9 +215,11 @@ python source/inference.py cv_dir=logs/cv input_csv=data/unseen.csv num_classes=
 <details>
 <summary>Resume, replay and export</summary>
 
+Use `swa=true swa_start=3 swa_lr=0.0001` to let GrayAI average weights and take over learning rate scheduling from epoch 3. `swa_anneal_epochs` defaults to 10. Choose either EMA or SWA.
+
 Both cosine and plateau use timm's linear warmup. Set `warmup_epochs` and `warmup_lr` under `_shared_` in [scheduler.yaml](configs/scheduler/scheduler.yaml). Warmup is off by default. With `warmup_epochs: 2`, the learning rate rises from `warmup_lr` to `training.lr` over the first two epochs. Cosine's `T_max` includes warmup and defaults to `training.epochs`. Use `scheduler.interval=step` to advance cosine after each successful optimizer update.
 
-Resume from a full `last.ckpt` using the original split. `epochs` is the target total. `run.json` links weights to the local source snapshot. Only unpack trusted snapshots; keep the original data, environment and weights separately.
+Resume from a full `last.ckpt` using the original split. `epochs` is the target total. `run.json` links weights to the local source snapshot. GrayAI saves each fold under `repro/snapshot/` and numbers subsequent snapshots. Only run trusted snapshots. Keep the original data, environment and weights separately.
 
 ```bash
 fold="$run/fold_1"
@@ -221,9 +227,7 @@ fold="$run/fold_1"
 python source/train.py fold=1 data.fold_csv="$run/fold.csv" ckpt_path="$fold/checkpoints/last.ckpt" epochs=3 trainer.accelerator=cpu
 python -m pip install -e '.[onnx]'
 python source/export_onnx.py checkpoint="$fold/checkpoints/best.ckpt" output=model.onnx 'shape=[1,28,28]'
-archive=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$fold/run.json")
-work=$(mktemp -d)
-python -m zipfile -e "$archive" "$work"
+work=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$fold/run.json")
 (cd "$work" && python source/train.py --config-name replay)
 ```
 
@@ -279,6 +283,8 @@ python source/export_onnx.py --help
   training.ema_decay     number in [0,1) (0.999)
   training.swa           bool (false), average at epoch end, mutually exclusive with EMA
   training.swa_start     first SWA epoch (1, one-based)
+  training.swa_lr        GrayAI SWALR target (training.lr)
+  training.swa_anneal_epochs  epochs to reach swa_lr (10)
   CLI shorthand          omit training. for any of the above, or use workers= for num_workers
 
   project_name          shared SwanLab and W&B project name (torch-hydra-template)
@@ -290,7 +296,7 @@ python source/export_onnx.py --help
   transforms.train.transforms.1.p          vertical flip probability (0)
   transforms.valid.transforms              validation, OOF and inference
   data.transforms       inherits transforms
-  snapshot              bool (true); archive source and resolved settings per fold
+  snapshot              bool (true); save source and resolved settings per fold
   strict_resume         bool (true), check active settings and world size in addition to the fold manifest
   hash_files            bool (false), include file contents in the digest once per run (requires filepath)
   output_policy         error (default) | overwrite; use a fresh directory for resume
@@ -504,7 +510,7 @@ python source/export_onnx.py --help
   author  = {Zan, Zhuheng},
   title   = {{PyTorch Hydra Template For AI}},
   year    = {2026},
-  version = {0.12.0},
+  version = {0.13.0},
   url     = {https://github.com/jermmy19998/pytorch_hydra_template}
 }
 ```

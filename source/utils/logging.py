@@ -1,16 +1,13 @@
 import csv
 import json
-import logging
 import os
 import re
+from functools import partial
 from pathlib import Path
 
 import torch
-from accelerate import Accelerator
-from accelerate.utils import LoggerType
+from grayai.callbacks import CSVLogger, ProgressBar, SwanLabLogger, WandBLogger
 from omegaconf import OmegaConf
-
-log = logging.LoggerAdapter(logging.getLogger(__name__), {"epoch_detail": True})
 
 
 def redact(value):
@@ -51,97 +48,49 @@ def run_metadata(config):
         "lr": config.optimizer.get("lr"),
         "batch_size": config.data.get("batch_size"),
         "fold": fold,
+        "monitor": config.metric.monitor,
+        "metric_targets": {
+            key: value._target_
+            for key, value in config.metric.items()
+            if OmegaConf.is_dict(value) and "_target_" in value
+        },
     }
 
 
-class CSVLogger:
-    name = "csv"
-
-    def __init__(self, save_dir, name="csv", prefix=""):
-        self.folder = Path(save_dir) / name
-        self.folder.mkdir(parents=True, exist_ok=True)
-        self.prefix = prefix
-        self.file = (self.folder / "metrics.csv").open("w+", encoding="utf-8", newline="")
-        self.fields = ["step", "epoch"]
-        self.writer = csv.DictWriter(self.file, fieldnames=self.fields)
-        self.writer.writeheader()
-
-    def store_init_configuration(self, params):
-        (self.folder / "hparams.yaml").write_text(
-            OmegaConf.to_yaml(params, sort_keys=True), encoding="utf-8"
-        )
-
-    def log(self, metrics, step):
-        row = {
-            "step": step,
-            **{self.prefix + k if k != "epoch" else k: v for k, v in metrics.items()},
-        }
-        new_fields = [key for key in row if key not in self.fields]
-        if new_fields:
-            # Extend the header only when a new stage or metric first appears.
-            self.file.seek(0)
-            previous = list(csv.DictReader(self.file))
-            self.file.seek(0)
-            self.file.truncate()
-            self.fields.extend(new_fields)
-            self.writer.writeheader()
-            self.writer.writerows(previous)
-        self.writer.writerow(row)
-        self.file.flush()
-
-    def finish(self):
-        self.file.close()
-
-
-def open_loggers(config, model, run, stack, accelerator):
-    """Use one tracker session per fold without closing the DDP process group."""
-    from accelerate.tracking import get_available_trackers
-
+def open_loggers(config, model, run, stack):
+    """Create GrayAI loggers only on the main rank, once per fold."""
     from configs import instantiate
 
     params = hyperparameters(config, model, run)
     loggers = []
-    trackers = {}
-    projects = {}
     for name, node in config.logger.items():
         if node is None:
             continue
-        if name == "csv":
-            csv_logger = instantiate(node, _convert_="all")
-            stack.callback(csv_logger.finish)
-            csv_logger.store_init_configuration(params)
-            loggers.append(csv_logger)
-            continue
-        kind = LoggerType(name)
-        if kind not in get_available_trackers():
-            raise ImportError(f'logger={name} requires python -m pip install -e ".[{name}]"')
         options = OmegaConf.to_container(node, resolve=True)
-        projects[name] = options.pop("project", config.project_name)
-        if kind == LoggerType.SWANLAB:
+        target = {"_target_": options.pop("_target_")}
+        if name == "csv":
+            folder = Path(options["save_dir"]) / options.get("name", "csv")
+            logger = instantiate(target, path=str(folder / "metrics.csv"))
+            logger.path.write_text("", encoding="utf-8")
+            OmegaConf.save(params, folder / "hparams.yaml")
+            logger = partial(log_csv, logger, options.get("prefix", ""))
+        elif name == "swanlab":
             options["name"] = run["swanlab_name"]
-        elif kind == LoggerType.WANDB:
+            logger = instantiate(target, _partial_=True)(config=params, **options)
+            stack.callback(logger.close)
+        elif name == "wandb":
+            import wandb
+
             options["dir"] = options.pop("save_dir")
             options["mode"] = "offline" if options.pop("offline", False) else "online"
             if options.get("id"):
                 options.setdefault("resume", "allow")
-        trackers[name] = options
-
-    if trackers:
-        project = next(iter(projects.values()))
-        accelerator.log_with = list(trackers)
-        if len(set(projects.values())) > 1:
-            from accelerate.tracking import SwanLabTracker, WandBTracker
-
-            accelerator.log_with = [
-                SwanLabTracker(projects["swanlab"], **trackers["swanlab"]),
-                WandBTracker(projects["wandb"], **trackers["wandb"]),
-            ]
-        try:
-            accelerator.init_trackers(project, config=params, init_kwargs=trackers)
-        finally:
-            for tracker in accelerator.trackers:
-                stack.callback(tracker.finish)
-        loggers.append(accelerator)
+            session = wandb.init(config=params, **options)
+            stack.callback(session.finish)
+            logger = instantiate(target, _partial_=True)(run=session)
+        else:
+            raise ValueError(f"Unknown logger: {name}")
+        loggers.append(logger)
     return loggers
 
 
@@ -163,26 +112,93 @@ def hyperparameters(config, model, run):
     return redact(hparams)
 
 
+def log_csv(logger, prefix, step, values):
+    """Keep earlier rows when a new stage introduces columns in GrayAI's fixed schema."""
+    from source.engine.checkpoint import atomic_output
+
+    path = logger.path
+    row = {prefix + k if k != "epoch" else k: v for k, v in values.items()}
+    if path.exists():
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = set(reader.fieldnames or []) - {"step"}
+            if fields and not fields.issuperset(row):
+                fields.update(row)
+                previous = list(reader)
+            else:
+                previous = None
+        if previous is not None:
+            with atomic_output(path) as tmp, tmp.open("w", encoding="utf-8", newline="") as out:
+                writer = csv.DictWriter(out, fieldnames=["step", *sorted(fields)])
+                writer.writeheader()
+                writer.writerows(previous)
+        for key in fields:
+            row.setdefault(key, "")
+    logger.log(step, row)
+
+
 def record_metrics(stage, scores, *, epoch, step, loggers):
     values = {f"{stage}/{key}": value for key, value in scores.items()}
-    log.info("epoch=%d step=%d %s", epoch, step, values)
     for logger in loggers:
-        if not isinstance(logger, Accelerator):
-            logger.log({"epoch": epoch, **values}, step=step)
-            continue
-        # The two SDKs use different step conventions for repeated validation events.
-        for tracker in logger.trackers:
-            emit = logger.log if len(logger.trackers) == 1 else tracker.log
-            metrics = {"epoch": epoch, **values}
-            if tracker.name == LoggerType.WANDB.value:
-                emit({"trainer/global_step": step, **metrics})
-                continue
-            if tracker.name == LoggerType.SWANLAB.value:
-                if getattr(tracker, "last_epoch_step", None) == step:
-                    metrics.pop("epoch")
-                tracker.last_epoch_step = step
-            emit(metrics, step=step)
+        if isinstance(logger, WandBLogger):
+            # W&B commits each event separately, even when train and val share a step.
+            logger.log(None, {"trainer/global_step": step, "epoch": epoch, **values})
+        elif isinstance(logger, SwanLabLogger):
+            logger.log(step, {"epoch": epoch, **values})
+        else:
+            logger(step, {"epoch": epoch, **values})
     return {key: torch.tensor(value, dtype=torch.float32) for key, value in values.items()}
+
+
+def log_oof(job, result, scores):
+    """The fold's training loggers are closed by the time the best weights are evaluated."""
+    progress = ProgressBar(monitor=job.metric.monitor)
+    with progress.display(job.training.fold):
+        progress.record("oof", scores)
+    csv_config = (job.get("logger") or {}).get("csv")
+    loggers = []
+    if csv_config:
+        path = Path(csv_config.save_dir) / csv_config.get("name", "csv") / "metrics.csv"
+        loggers.append(partial(log_csv, CSVLogger(path), csv_config.get("prefix", "")))
+    values = record_metrics(
+        "oof", scores, epoch=result["epoch"], step=result["global_step"], loggers=loggers
+    )
+    result["metrics"].update(values)
+
+
+def report_cv(config, table, scores, total, volume_count):
+    from source.dataset.io import write_table
+
+    root = Path(config.paths.output_dir)
+    write_table(
+        root / "cv_results.csv", table, list(dict.fromkeys(k for row in table for k in row))
+    )
+    monitor = "oof/" + config.metric.monitor.removeprefix("val/")
+    values = torch.tensor([row[monitor] for row in table])
+    samples = sum(row["samples"] for row in table)
+    loss = sum(row["oof/loss"] * row["samples"] for row in table) / samples
+    mean, std = values.mean(), values.std(correction=0)
+    write_report(
+        root / "cv_summary.json",
+        {
+            "folds": [row["fold"] for row in table],
+            "complete": samples == total,
+            "samples": samples,
+            "volumes": volume_count,
+            "monitor": config.metric.monitor,
+            "mean_score": mean.item(),
+            "std_score": std.item(),
+            "oof_loss": loss,
+            "oof_metrics": scores,
+            "oof_accuracy": scores.get("acc"),
+        },
+    )
+    return {
+        "cv/mean": mean,
+        "cv/std": std,
+        "oof/loss": torch.tensor(loss),
+        **{f"oof/{key}": torch.tensor(value) for key, value in scores.items()},
+    }
 
 
 def summarize_run(results, output_dir):
@@ -205,22 +221,86 @@ def summarize_run(results, output_dir):
     return aggregated
 
 
-def open_outputs(config, fold, run, stack, concurrent, accelerator):
+def save_snapshot(config, run):
+    """Give GrayAI only the training files and this fold's resolved configuration."""
+    import hashlib
+    import shutil
+    from tempfile import TemporaryDirectory
+
+    from grayai.utils import snapshot
+
+    from configs import PROJECT_ROOT, resolved_job
+
+    output = Path(run["output_dir"])
+    job = redact(resolved_job(config))
+    with TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+
+        # GrayAI takes one directory. Stage links to avoid copying the source twice.
+        def link_file(src, dst):
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
+
+        for name in ("source", "configs"):
+            shutil.copytree(
+                PROJECT_ROOT / name,
+                stage / name,
+                symlinks=True,
+                copy_function=link_file,
+                ignore=shutil.ignore_patterns("__pycache__", ".*", "replay.yaml"),
+            )
+        package = PROJECT_ROOT / "pyproject.toml"
+        if package.is_file() and not package.is_symlink():
+            link_file(package, stage / package.name)
+        OmegaConf.save(job, stage / "resolved.yaml")
+        OmegaConf.save(replay_job(job, run["fold"]), stage / "configs/replay.yaml")
+        folder = snapshot(stage, output / "repro")
+
+    # GrayAI skips CSV files. Keep the frozen split alongside the code.
+    shutil.copyfile(output / "fold.csv", folder / "fold.csv")
+    files = {
+        str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file()
+    }
+    run["snapshot_id"] = hashlib.sha256(json.dumps(files).encode()).hexdigest()
+    run["snapshot_path"] = str(folder)
+    write_report(folder / "manifest.json", {"files": files, "data_sha256": run["data_sha256"]})
+
+
+def replay_job(job, fold):
+    """Point a replay at the frozen split and a fresh output directory."""
+    job["training"]["fold"] = [fold]
+    job["paths"].update(output_dir="${hydra:runtime.output_dir}", log_dir="logs")
+    job["run_id"] = "replay_${now:%Y%m%d_%H%M%S_%f}"
+    job["output_policy"] = "error"
+    checkpoint = (job.get("callbacks") or {}).get("model_checkpoint")
+    if checkpoint:
+        checkpoint["dirpath"] = "${paths.output_dir}/checkpoints"
+    for logger in (job.get("logger") or {}).values():
+        if logger and "save_dir" in logger:
+            logger["save_dir"] = "${paths.output_dir}"
+        if logger and "log_dir" in logger:
+            logger["log_dir"] = "${paths.output_dir}/swanlog"
+    job["data"].update(fold_csv="fold.csv", image_root=None, columns={})
+    job["defaults"] = [{"hydra": "logging"}, "_self_"]
+    return job
+
+
+def open_outputs(config, model, run, stack, concurrent):
     """Only the main process writes snapshots and owns the display and loggers."""
-    from grayai.callbacks import ProgressBar, RichModelSummary
+    from grayai.callbacks import RichModelSummary
 
     loggers = []
     if not config.trainer.fast_dev_run:
         if config.snapshot:
-            from source.utils.snapshot import save_snapshot
-
-            run.update(
-                save_snapshot(config, fold.split, fold.device, data_sha256=config.data_sha256)
-            )
+            save_snapshot(config, run)
         if config.get("logger"):
-            loggers = open_loggers(config, fold.model, run, stack, accelerator)
+            loggers = open_loggers(config, model, run, stack)
 
-    RichModelSummary().show(fold.model)
+    RichModelSummary().show(model)
     progress = ProgressBar(monitor=config.metric.monitor)
     stack.enter_context(progress.display(config.training.fold, parallel=concurrent))
     return progress, loggers

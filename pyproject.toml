@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torch-hydra-template"
-version = "0.12.0"
+version = "0.13.0"
 readme = "README.md"
 description = "Native PyTorch training with Hydra configuration"
 requires-python = ">=3.11"
@@ -13,7 +13,7 @@ dependencies = [
     "scikit-learn>=1.6,<2",
     "torchmetrics>=1.6,<2",
     "accelerate>=1.16,<2",
-    "grayai[progress]>=0.7.0,<0.8",
+    "grayai>=0.11.0,<0.13",
     "albumentations>=2.0.8,<3",
     "timm>=1.0,<2", "torch>=2.6,<3", "torchvision>=0.21,<1", "numpy>=1.26,<3",
     "hydra-core>=1.4.0rc3,<1.5", "hydra-colorlog>=1.2,<2",

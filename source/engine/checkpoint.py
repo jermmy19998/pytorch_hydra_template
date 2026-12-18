@@ -1,10 +1,11 @@
 """Serialize and restore native training state at epoch boundaries."""
 
-import logging
+import hashlib
+import json
 import random
 import shutil
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -12,8 +13,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-from accelerate.utils import load, save
-from grayai.callbacks import EMA
+from accelerate.utils import load
+from grayai.callbacks import EMA, SWA
 
 CHECKPOINT_EXTENSIONS = (".ckpt", ".pt", ".torchscript")
 
@@ -21,6 +22,8 @@ CHECKPOINT_EXTENSIONS = (".ckpt", ".pt", ".torchscript")
 def evaluation_model(model, average):
     if isinstance(average, EMA):
         return average.finalize()
+    if isinstance(average, SWA):
+        return average.swa_model.module if average.swa_model is not None else model
     if average is not None and average.n_averaged.item():
         return average.module
     return model
@@ -63,7 +66,9 @@ def resume_signature(config):
     settings.update(resolved_fields(training, ("seed", "ema", "ema_decay", "swa", "swa_start")))
     if not training.ema:
         settings.pop("ema_decay", None)
-    if not training.swa:
+    if training.swa:
+        settings.update(resolved_fields(training, ("swa_lr", "swa_anneal_epochs")))
+    else:
         settings.pop("swa_start", None)
     if config.aggregation != "topk_mean":
         settings.pop("top_k", None)
@@ -101,8 +106,6 @@ def prepare_checkpoint(config, checkpoint, run, *, accelerator, **components):
     """Bind the same set of components for restoring and saving epoch state."""
     if not checkpoint and not config.ckpt_path:
         return 0, 0, None, None
-    if checkpoint and not checkpoint.dirpath:
-        checkpoint.dirpath = Path(config.paths.output_dir) / "checkpoints"
     signature = resume_signature(config)
     # timm's Plateau state omits the patience and cooldown counters.
     scheduler = components["scheduler"]
@@ -112,14 +115,17 @@ def prepare_checkpoint(config, checkpoint, run, *, accelerator, **components):
     start, step, best = 0, 0, None
     if config.ckpt_path:
         start, step, best = resume_checkpoint(
-            config.ckpt_path, checkpoint=checkpoint, strict=config.strict_resume, **components
+            config.ckpt_path,
+            checkpoint=checkpoint if accelerator.is_main_process else None,
+            strict=config.strict_resume,
+            run=run,
+            **components,
         )
-    scripted = checkpoint is not None and checkpoint.extension == ".torchscript"
     make_state = partial(
         checkpoint_state,
         run=run,
-        scripted=scripted,
-        get_weights=accelerator.get_state_dict,
+        format=checkpoint.format if checkpoint else None,
+        averaging="ema_model" if config.training.ema else "swa_model",
         **components,
     )
     return start, step, best, make_state
@@ -130,8 +136,8 @@ def checkpoint_state(
     streams=None,
     *,
     run=None,
-    scripted=False,
-    get_weights,
+    format,
+    averaging,
     average=None,
     signature=None,
     model,
@@ -148,28 +154,28 @@ def checkpoint_state(
     device,
 ):
     selected = evaluation_model(model, average)
-    state = {"epoch": epoch, "global_step": global_step}
-    if scripted:
-        state["scripted"] = torch.jit.script(selected).eval()
-    else:
-        state["state_dict"] = get_weights(selected)
-    if run is not None:
-        state["run"] = run
+    weights = {"model": selected}
+    state = {"run": run, "weights": weights}
     if weights_only:
         return state
+    components = {"optimizer": optimizer, "scheduler": scheduler, "scaler": scaler}
+    if format == "ckpt":
+        weights.update(components, model=model)
+        if average is not None:
+            weights[averaging] = average
+    else:
+        state.update({k: obj.state_dict() for k, obj in components.items() if obj is not None})
+        if average is not None:
+            state.update(raw_model=model.state_dict(), average=average.state_dict())
     state.update(
+        epoch=epoch,
+        global_step=global_step,
         signature=signature,
-        raw_model=get_weights(model) if average is not None else None,
-        average=average.state_dict() if average is not None else None,
-        optimizer=optimizer.state_dict(),
-        scheduler=scheduler.state_dict() if scheduler else None,
-        scaler=scaler.state_dict() if scaler is not None else {},
         best_score=best_score,
         monitor=monitor,
         mode=mode,
         data=data,
-        checkpoint=None,
-        early=(early.best, early.wait) if early else None,
+        early=early.state_dict() if early else None,
         **local_rng(device),
     )
     if streams:
@@ -177,21 +183,53 @@ def checkpoint_state(
     return state
 
 
+def resume_file(path):
+    return Path(str(path) + ".resume")
+
+
+def weight_digest(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _load_checkpoint(path, *, resume=False):
-    if Path(path).suffix.lower() != ".torchscript":
-        return load(path, map_location="cpu", weights_only=True)
-    extra = {"training.pt": b""} if resume else {}
-    module = torch.jit.load(str(path), map_location="cpu", _extra_files=extra)
-    state = {}
-    if extra.get("training.pt"):
-        state = load(BytesIO(extra["training.pt"]), map_location="cpu", weights_only=True)
-    state["state_dict"] = module.state_dict()
+    if Path(path).suffix.lower() == ".torchscript":
+        extra = {"training.pt": b""} if resume else {}
+        module = torch.jit.load(str(path), map_location="cpu", _extra_files=extra)
+        state = {"state_dict": module.state_dict()}
+        if extra.get("training.pt"):
+            state.update(
+                load(BytesIO(extra["training.pt"]), map_location="cpu", weights_only=True)
+            )
+    else:
+        state = load(path, map_location="cpu", weights_only=True)
+        if "model" in state and "best_epoch" in state:
+            state["state_dict"] = state.pop("model")
+            average = state.get("ema_model", state.get("swa_model"))
+            if average is not None:
+                state.update(raw_model=state["state_dict"], average=average)
+                averaged_weights = average.get("model", average)
+                if averaged_weights is not None and averaged_weights["n_averaged"].item():
+                    state["state_dict"] = {
+                        k.removeprefix("module."): v
+                        for k, v in averaged_weights.items()
+                        if k.startswith("module.")
+                    }
+        elif "state_dict" not in state:
+            state = {"state_dict": state}
+    if resume and resume_file(path).is_file():
+        metadata = load(resume_file(path), map_location="cpu", weights_only=True)
+        if metadata.pop("sha256") != weight_digest(path):
+            raise ValueError("Resume metadata does not match checkpoint weights")
+        if not metadata["validated"]:
+            state["score"] = None
+        state.update(metadata)
     return state
 
 
 def load_weights(model, path):
     state = _load_checkpoint(path)
-    model.load_state_dict(state.get("state_dict", state))
+    model.load_state_dict(state["state_dict"])
     return state
 
 
@@ -229,8 +267,8 @@ def _extended_cosine(previous, current):
 
 
 def _check_resume(state, data, monitor, mode, signature, strict):
-    if "optimizer" not in state:
-        raise ValueError("Resume requires a full native checkpoint, not weights alone")
+    if "optimizer" not in state or "data" not in state:
+        raise ValueError("Resume requires a full checkpoint and its matching .resume file")
     if (state.get("monitor", monitor), state.get("mode", mode)) != (monitor, mode):
         raise ValueError("Resume requires the same metric monitor and mode")
     if any(data[key] != state["data"][key] for key in ("fold", "fold_sha256")):
@@ -240,6 +278,9 @@ def _check_resume(state, data, monitor, mode, signature, strict):
             raise ValueError("Checkpoint input settings differ")
         previous = state["signature"]
         # Older timm checkpoints named the concrete scheduler instead of the preset.
+        early = previous.get("early_stopping")
+        if early and early.get("_target_") == "source.engine.callbacks.EarlyStopping":
+            early["_target_"] = "grayai.callbacks.EarlyStopping"
         schedule = previous.get("scheduler") or {}
         preset = {
             "timm.scheduler.CosineLRScheduler": "cosine",
@@ -298,6 +339,7 @@ def resume_checkpoint(
     average=None,
     signature=None,
     strict=True,
+    run=None,
 ):
     state = _load_checkpoint(path, resume=True)
     _check_resume(state, data, monitor, mode, signature, strict)
@@ -309,65 +351,90 @@ def resume_checkpoint(
     if average is not None:
         average.load_state_dict(state["average"])
     optimizer.load_state_dict(state["optimizer"])
-    if scheduler and state["scheduler"] is not None:
-        if _extended_cosine(state.get("signature") or {}, signature or {}):
+    if scheduler and state.get("scheduler") is not None:
+        swa_active = isinstance(average, SWA) and average.swa_model is not None
+        if not swa_active and _extended_cosine(state.get("signature") or {}, signature or {}):
             if scheduler.t_in_epochs:
                 scheduler.step(state["epoch"] + 1)
             else:
                 scheduler.step_update(state["global_step"])
         else:
             scheduler.load_state_dict(state["scheduler"])
-    if scaler is not None and state["scaler"]:
+    if scaler is not None and state.get("scaler"):
         scaler.load_state_dict(state["scaler"])
     if early and state["early"]:
-        early.best, early.wait = state["early"]
-    if checkpoint and state["checkpoint"]:
-        checkpoint.restore(path, state)
+        saved = state["early"]
+        if isinstance(saved, (tuple, list)):  # Pre-GrayAI checkpoints.
+            best, wait = saved
+            saved = dict(early.state_dict(), best_value=best, num_bad_steps=wait)
+        early.load_state_dict(saved)
+    if checkpoint and state.get("saver"):
+        checkpoint.load_state_dict(state["saver"])
+        if checkpoint.best_epoch is not None:
+            previous = Path(path)
+            if (
+                state["epoch"] != checkpoint.best_epoch
+                or state.get("score") != checkpoint.best_score
+            ):
+                previous = previous.with_name("best" + previous.suffix)
+            if not previous.is_file():
+                previous = Path(state["run"]["best_model_path"])
+            best = checkpoint.directory / f"best.{checkpoint.format}"
+            checkpoint.directory.mkdir(parents=True, exist_ok=True)
+            if previous.resolve() != best.resolve():
+                carry_best_checkpoint(previous, best, model, checkpoint)
+                info = previous.with_name("best.json")
+                if info.exists():
+                    from source.utils.logging import write_report
+
+                    report = json.loads(info.read_text(encoding="utf-8"))
+                    if (
+                        report["epoch"] == checkpoint.best_epoch
+                        and report["score"] == checkpoint.best_score
+                    ):
+                        write_report(
+                            best.with_suffix(".json"), {**report, "checkpoint": best.name}
+                        )
+                    else:
+                        write_report(
+                            best.with_suffix(".json"),
+                            {
+                                "checkpoint": best.name,
+                                "epoch": checkpoint.best_epoch,
+                                "score": checkpoint.best_score,
+                            },
+                        )
+            run.update(
+                best_model_path=str(best),
+                best_score=checkpoint.best_score,
+                best_epoch=checkpoint.best_epoch,
+            )
     _restore_rng(state, device, signature)
     return state["epoch"] + 1, state["global_step"], state.get("best_score", state.get("best_acc"))
 
 
 def link_checkpoint(source, dest):
-    with atomic_output(dest) as tmp:
-        try:
-            tmp.hardlink_to(source)
-        except OSError:
-            shutil.copyfile(source, tmp)
+    """Keep weights and their optional resume state together under each alias."""
+    for src, dst in ((source, dest), (resume_file(source), resume_file(dest))):
+        if not src.is_file():
+            dst.unlink(missing_ok=True)
+            continue
+        with atomic_output(dst) as tmp:
+            try:
+                tmp.hardlink_to(src)
+            except OSError:
+                shutil.copyfile(src, tmp)
 
 
-def carry_best_checkpoint(previous, best, scripted):
-    """Re-encode a previous winner only when the resumed run switches serialization."""
-    if (previous.suffix == ".torchscript") == (best.suffix == ".torchscript"):
+def carry_best_checkpoint(previous, best, model, saver):
+    """Keep the original best for inference when resuming in a new directory."""
+    if previous.suffix == best.suffix:
         link_checkpoint(previous, best)
         return
-    state = _load_checkpoint(previous, resume=True)
-    if best.suffix == ".torchscript":
-        state["scripted"] = deepcopy(scripted)
-        state["scripted"].load_state_dict(state.pop("state_dict"))
-    save_checkpoints(state, [best], set(), False)
-
-
-def save_checkpoints(state, destinations, owned, verbose):
-    """Serialize once and link the other names to the same checkpoint."""
-    saved = None
-    for dest in filter(None, destinations):
-        dest = Path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if saved is None:
-            with atomic_output(dest) as tmp:
-                if dest.suffix == ".torchscript":
-                    module = state.pop("scripted")
-                    extra = {}
-                    if "optimizer" in state:
-                        buffer = BytesIO()
-                        save(state, buffer)
-                        extra["training.pt"] = buffer.getvalue()
-                    torch.jit.save(module, str(tmp), _extra_files=extra)
-                else:
-                    save(state, tmp)
-            saved = dest
-        else:
-            link_checkpoint(saved, dest)
-        owned.add(str(dest))
-        if verbose:
-            logging.getLogger(__name__).info("Saved %s", dest)
+    selected = deepcopy(model)
+    load_weights(selected, previous)
+    with TemporaryDirectory(dir=best.parent) as temp:
+        writer = copy(saver)
+        writer.directory = Path(temp)
+        paths = writer.save(selected, epoch=saver.best_epoch, score=saver.best_score)
+        link_checkpoint(paths["last"], best)

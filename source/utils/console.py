@@ -1,13 +1,10 @@
 import logging
-from collections.abc import Sequence
 from pathlib import Path
 
-import rich
-import rich.syntax
-import rich.tree
-from omegaconf import DictConfig, OmegaConf
-from rich.console import Console
-from rich.text import Text
+from grayai.utils import log_config
+from omegaconf import OmegaConf
+
+from source.utils.logging import redact
 
 
 class JobFormatter(logging.Formatter):
@@ -29,51 +26,22 @@ def job_log_handler():
     )
 
 
-def print_config_tree(
-    config: DictConfig,
-    print_order: Sequence[str] = (
-        "data",
-        "model",
-        "callbacks",
-        "logger",
-        "trainer",
-        "paths",
-    ),
-    resolve: bool = False,
-    save_to_file: bool = False,
-) -> None:
-    """Display priority fields first, then the remaining Hydra configuration."""
-    tree = rich.tree.Tree(
-        Text("CONFIG", style="bold bright_yellow"), style="bright_white", guide_style="bright_cyan"
-    )
-
-    queue = [field for field in print_order if field in config]
-    queue.extend(field for field in config if field != "hydra" and field not in print_order)
-    for field in queue:
-        branch = tree.add(Text(field, style="bold bright_cyan"))
-
-        config_group = config[field]
-        if isinstance(config_group, DictConfig):
-            branch_content = OmegaConf.to_yaml(config_group, resolve=resolve)
-        else:
-            branch_content = str(config_group)
-
-        branch.add(
-            rich.syntax.Syntax(
-                branch_content, "yaml", theme="ansi_dark", background_color="default"
-            )
-        )
-
-    console = rich.get_console()
-    console.print(tree)
-    handler = job_log_handler()
-    if handler:
-        handler.acquire()
-        try:
-            Console(file=handler.stream, width=console.width, color_system=None).print(tree)
-        finally:
-            handler.release()
-
-    if save_to_file:
-        with open(Path(config.paths.output_dir, "config_tree.log"), "w") as file:
-            rich.print(tree, file=file)
+def print_config_tree(config, *, resolve=False, save_to_file=False):
+    """Let GrayAI render the job once for Hydra and the optional configuration log."""
+    job = OmegaConf.masked_copy(config, [key for key in config if key != "hydra"])
+    values = redact(OmegaConf.to_container(job, resolve=resolve))
+    if not save_to_file:
+        log_config(values)
+        return
+    logger = logging.getLogger("grayai.snapshot")
+    path = Path(config.paths.output_dir) / "config_tree.log"
+    handler = logging.FileHandler(path, mode="w", encoding="utf-8")
+    previous = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        log_config(values)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
+        handler.close()
